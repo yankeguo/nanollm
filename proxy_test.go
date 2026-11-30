@@ -11,6 +11,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2285,4 +2288,133 @@ func TestProxyRejectsOversizedDecodedBody(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, authed(req))
 	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+}
+
+type controlledReadCloser struct {
+	started  chan struct{}
+	release  chan struct{}
+	finished chan struct{}
+	start    sync.Once
+	unblock  sync.Once
+	finish   sync.Once
+}
+
+func newControlledReadCloser() *controlledReadCloser {
+	return &controlledReadCloser{
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+		finished: make(chan struct{}),
+	}
+}
+
+func (r *controlledReadCloser) Read(p []byte) (int, error) {
+	r.start.Do(func() { close(r.started) })
+	<-r.release
+	p[0] = 'x'
+	r.finish.Do(func() { close(r.finished) })
+	return 1, nil
+}
+
+func (r *controlledReadCloser) Close() error {
+	r.unblock.Do(func() { close(r.release) })
+	return nil
+}
+
+type stubErrorWriter struct {
+	err error
+}
+
+func (w stubErrorWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestPumpStreamKeepaliveFailureClosesAndJoinsRead(t *testing.T) {
+	src := newControlledReadCloser()
+	t.Cleanup(func() { _ = src.Close() })
+	body := &firstReadReader{r: src}
+	boom := errors.New("client disconnected")
+
+	err := pumpStream(io.Discard, stubErrorWriter{err: boom}, body, time.Millisecond, nil)
+	require.ErrorIs(t, err, boom)
+
+	select {
+	case <-src.started:
+	default:
+		t.Error("the upstream read never started")
+	}
+	select {
+	case <-src.release:
+	default:
+		t.Error("keepalive failure returned without closing the in-flight read")
+	}
+
+	// The old implementation returns with firstReadReader.Read still blocked.
+	// Release it here and access the same counters as forward does; under -race
+	// this is the original counter-vs-in-flight-read negative control.
+	_ = src.Close()
+	var size int64
+	var first time.Time
+	for i := 0; i < 10000; i++ {
+		size = body.size
+		first = body.first
+		if i%10 == 0 {
+			runtime.Gosched()
+		}
+	}
+	require.Equal(t, int64(1), size)
+	require.False(t, first.IsZero())
+	select {
+	case <-src.finished:
+	default:
+		t.Error("keepalive failure returned before the in-flight read finished")
+	}
+}
+
+type ownershipCallLogger struct {
+	calls []CallRecord
+	owns  bool
+}
+
+func (l *ownershipCallLogger) Record(rec CallRecord) {
+	l.calls = append(l.calls, rec)
+}
+
+func (l *ownershipCallLogger) OwnsResponseFile() bool {
+	return l.owns
+}
+
+func TestProxyResponseFileOwnershipHandoff(t *testing.T) {
+	for _, owns := range []bool{false, true} {
+		t.Run(fmt.Sprintf("owns=%t", owns), func(t *testing.T) {
+			largeText := bytes.Repeat([]byte("x"), maxInlineDetailBytes+1024)
+			response := make([]byte, 0, len(largeText)+96)
+			response = append(response, `{"data":"`...)
+			response = append(response, largeText...)
+			response = append(response, `","usage":{"prompt_tokens":11,"completion_tokens":2}}`...)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(response)
+			}))
+			t.Cleanup(upstream.Close)
+
+			logger := &ownershipCallLogger{owns: owns}
+			provider := Provider{Name: "primary", OpenAICompletions: ep(upstream.URL)}
+			p := &Proxy{Logger: logger, Protocol: protocolOpenAICompletions}
+			req := httptest.NewRequest(http.MethodPost, "/api.openai.com/v1/chat/completions", nil)
+			meta := &requestMeta{Model: "fast", Body: []byte(`{"model":"fast"}`)}
+			err := p.forward(httptest.NewRecorder(), req, meta, provider)
+			require.NoError(t, err)
+			require.Len(t, logger.calls, 1)
+			path := logger.calls[0].ResponseFile
+			require.NotEmpty(t, path)
+			if owns {
+				t.Cleanup(func() { _ = os.Remove(path) })
+				_, err = os.Stat(path)
+				require.NoError(t, err, "the response owner must receive a live spool path")
+			} else {
+				_, err = os.Stat(path)
+				require.ErrorIs(t, err, os.ErrNotExist, "proxy retains cleanup when the logger declines ownership")
+			}
+		})
+	}
 }

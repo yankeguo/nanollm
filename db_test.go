@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	gormmysql "gorm.io/driver/mysql"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 func TestNormalizeMySQLDSN(t *testing.T) {
@@ -52,6 +53,65 @@ func TestClipErrorUTF8(t *testing.T) {
 	require.True(t, utf8.ValidString(got))
 	require.LessOrEqual(t, len(got), maxErrorLen)
 	require.Equal(t, prefix, got)
+}
+
+type adminExplainRow struct {
+	Type  string
+	Key   string
+	Rows  int64
+	Extra string
+}
+
+// TestAdminDistinctPlanMySQL pins the bounded filter-option query to its
+// covering (created_at, model) index. Removing either the composite index or
+// the FORCE INDEX clause makes this test fail instead of silently regressing
+// to a near-full dimension-index scan as table statistics change.
+func TestAdminDistinctPlanMySQL(t *testing.T) {
+	rawDSN := os.Getenv("NANOLLM_TEST_MYSQL_DSN")
+	if rawDSN == "" {
+		t.Skip("set NANOLLM_TEST_MYSQL_DSN to a disposable MySQL 8.x database to run this SQL integration test")
+	}
+	dsn, err := normalizeMySQLDSN(rawDSN)
+	require.NoError(t, err)
+	db, err := gorm.Open(gormmysql.Open(dsn), &gorm.Config{
+		NowFunc: func() time.Time { return time.Now().UTC() },
+		Logger:  gormlogger.Default.LogMode(gormlogger.Silent),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	require.NoError(t, db.AutoMigrate(&LLMCallIndex{}))
+	require.NoError(t, db.Exec("DELETE FROM llm_call_index").Error)
+
+	base := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	rows := make([]LLMCallIndex, 10_000)
+	for i := range rows {
+		rows[i] = LLMCallIndex{
+			ID: fmt.Sprintf("%026d", i+1), CreatedAt: base.AddDate(0, 0, -(i % 90)),
+			Model: fmt.Sprintf("model-%d", i%7), Provider: "p", APIKeyName: "k",
+			ResponseMode: responseModeJSON, HTTPStatus: 200,
+		}
+	}
+	require.NoError(t, db.CreateInBatches(&rows, 500).Error)
+	require.NoError(t, db.Exec("ANALYZE TABLE llm_call_index").Error)
+	f := adminFilter{Bounded: true, From: base.AddDate(0, 0, -7), To: base.Add(time.Hour)}
+	names, err := queryDistinct(db, f, "model")
+	require.NoError(t, err)
+	require.Len(t, names, 7)
+
+	statement := applyAdminFilter(db.Session(&gorm.Session{DryRun: true}).
+		Model(&LLMCallIndex{}).Table("llm_call_index FORCE INDEX (idx_llm_call_index_created_model)"), f, "model").
+		Distinct().Order("model ASC").Limit(adminDistinctLimit).Pluck("model", &[]string{}).Statement
+	var plans []adminExplainRow
+	require.NoError(t, db.Raw("EXPLAIN "+statement.SQL.String(), statement.Vars...).Scan(&plans).Error)
+	require.Len(t, plans, 1)
+	require.Equal(t, "idx_llm_call_index_created_model", plans[0].Key)
+	require.Equal(t, "range", plans[0].Type)
+	require.Less(t, plans[0].Rows, int64(5_000), "the 7-day window must bound the examined rows; table total is 10,000")
+	t.Logf("EXPLAIN after: type=%s key=%s rows=%d extra=%s", plans[0].Type, plans[0].Key, plans[0].Rows, plans[0].Extra)
 }
 
 // TestUsageSeriesMetricAveragesMySQL verifies the /usage chart filters against

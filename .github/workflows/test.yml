@@ -19,5 +19,11 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: setup-bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: build-web
+        run: cd web && bun install --frozen-lockfile && bun run build
+
       - name: test
         run: go test -race ./...

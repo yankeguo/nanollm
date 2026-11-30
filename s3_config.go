@@ -12,7 +12,9 @@ import (
 )
 
 const (
-	defaultS3PresignTTL     = 7 * 24 * time.Hour
+	minS3PresignTTL         = time.Second
+	maxS3PresignTTL         = 168 * time.Hour
+	defaultS3PresignTTL     = maxS3PresignTTL
 	defaultS3GzipThreshold  = int64(1 << 20)
 	defaultS3RequestTimeout = 30 * time.Second
 )
@@ -81,9 +83,9 @@ func (c *S3Config) UnmarshalYAML(node *yaml.Node) error {
 		configured:      true,
 	}
 	if strings.TrimSpace(raw.PresignTTL) != "" {
-		d, err := parseS3Duration(raw.PresignTTL)
-		if err != nil || d <= 0 {
-			return fmt.Errorf("config: s3.presign_ttl must be a positive duration")
+		d, err := parseS3PresignTTL(raw.PresignTTL)
+		if err != nil {
+			return fmt.Errorf("config: s3.presign_ttl %w", err)
 		}
 		c.PresignTTL = d
 		c.presignTTLSet = true
@@ -111,6 +113,24 @@ func parseS3Duration(s string) (time.Duration, error) {
 		return time.Duration(days * 24 * float64(time.Hour)), nil
 	}
 	return time.ParseDuration(s)
+}
+
+func parseS3PresignTTL(raw string) (time.Duration, error) {
+	d, err := parseS3Duration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("must be a valid duration")
+	}
+	if err := validateS3PresignTTL(d); err != nil {
+		return 0, err
+	}
+	return d, nil
+}
+
+func validateS3PresignTTL(d time.Duration) error {
+	if d < minS3PresignTTL || d > maxS3PresignTTL {
+		return fmt.Errorf("must be between 1s and 168h inclusive")
+	}
+	return nil
 }
 
 type envLookup func(string) (string, bool)
@@ -189,9 +209,9 @@ func (c *S3Config) applyEnv(lookup envLookup) error {
 		return err
 	}
 	if v, ok := lookup("S3_PRESIGN_TTL"); ok && strings.TrimSpace(v) != "" {
-		d, err := parseS3Duration(v)
-		if err != nil || d <= 0 {
-			return fmt.Errorf("config: S3_PRESIGN_TTL must be a positive duration")
+		d, err := parseS3PresignTTL(v)
+		if err != nil {
+			return fmt.Errorf("config: S3_PRESIGN_TTL %w", err)
 		}
 		c.PresignTTL = d
 		c.presignTTLSet = true
@@ -266,8 +286,8 @@ func (c S3Config) validate() error {
 			return fmt.Errorf("config: s3.%s must be an http(s) URL without embedded credentials", item.name)
 		}
 	}
-	if c.PresignTTL <= 0 {
-		return fmt.Errorf("config: s3.presign_ttl must be positive")
+	if err := validateS3PresignTTL(c.PresignTTL); err != nil {
+		return fmt.Errorf("config: s3.presign_ttl %w", err)
 	}
 	if c.GzipThreshold < 0 {
 		return fmt.Errorf("config: s3.gzip_threshold must be >= 0")

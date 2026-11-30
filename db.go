@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/aws/smithy-go"
 	"github.com/go-sql-driver/mysql"
 	"github.com/oklog/ulid/v2"
 	gormmysql "gorm.io/driver/mysql"
@@ -58,11 +61,11 @@ type CallRecord struct {
 // bytes live only in S3; this table intentionally contains no blob columns.
 type LLMCallIndex struct {
 	ID             string    `json:"id" gorm:"column:id;type:char(26);primaryKey"`
-	CreatedAt      time.Time `json:"created_at" gorm:"column:created_at;type:datetime;not null;index"`
-	Model          string    `json:"model" gorm:"column:model;type:varchar(255);not null;index"`
-	Provider       string    `json:"provider" gorm:"column:provider;type:varchar(255);not null;index"`
+	CreatedAt      time.Time `json:"created_at" gorm:"column:created_at;type:datetime;not null;index;index:idx_llm_call_index_created_model,priority:1;index:idx_llm_call_index_created_provider,priority:1;index:idx_llm_call_index_created_api_key,priority:1"`
+	Model          string    `json:"model" gorm:"column:model;type:varchar(255);not null;index;index:idx_llm_call_index_created_model,priority:2"`
+	Provider       string    `json:"provider" gorm:"column:provider;type:varchar(255);not null;index;index:idx_llm_call_index_created_provider,priority:2"`
 	ProviderModel  string    `json:"provider_model" gorm:"column:provider_model;type:varchar(255);not null"`
-	APIKeyName     string    `json:"api_key_name" gorm:"column:api_key_name;type:varchar(255);not null;index"`
+	APIKeyName     string    `json:"api_key_name" gorm:"column:api_key_name;type:varchar(255);not null;index;index:idx_llm_call_index_created_api_key,priority:2"`
 	InputTokens    int64     `json:"input_tokens" gorm:"column:input_tokens;type:bigint;not null"`
 	OutputTokens   int64     `json:"output_tokens" gorm:"column:output_tokens;type:bigint;not null"`
 	CacheTokens    int64     `json:"cache_tokens" gorm:"column:cache_tokens;type:bigint;not null"`
@@ -172,9 +175,113 @@ func callObjectPrefix(createdAt time.Time, id string) string {
 	return fmt.Sprintf("calls/%04d/%02d/%02d/%s", createdAt.Year(), createdAt.Month(), createdAt.Day(), id)
 }
 
-func (l *gormCallLogger) Record(rec CallRecord) {
-	if l == nil || l.db == nil {
+// responseFileOwner transfers cleanup of CallRecord.ResponseFile from the
+// proxy's per-request spool to the logger. Only the asynchronous production
+// logger implements it; synchronous test loggers keep the old ownership model.
+type responseFileOwner interface {
+	OwnsResponseFile() bool
+}
+
+const callArchiveQueueSize = 64
+
+type callArchiveJob struct {
+	call LLMCallIndex
+	rec  CallRecord
+}
+
+type asyncCallLogger struct {
+	logger *gormCallLogger
+	queue  chan callArchiveJob
+	wg     sync.WaitGroup
+	mu     sync.RWMutex
+	closed bool
+}
+
+func newAsyncGormCallLogger(db *gorm.DB, store CallDetailStore) *asyncCallLogger {
+	return newAsyncGormCallLoggerQueue(db, store, callArchiveQueueSize)
+}
+
+func newAsyncGormCallLoggerQueue(db *gorm.DB, store CallDetailStore, capacity int) *asyncCallLogger {
+	if capacity < 1 {
+		capacity = 1
+	}
+	l := &asyncCallLogger{
+		logger: newGormCallLogger(db, store),
+		queue:  make(chan callArchiveJob, capacity),
+	}
+	l.wg.Add(1)
+	go func() {
+		defer l.wg.Done()
+		for job := range l.queue {
+			l.logger.archive(job)
+			removeArchivedResponseFile(job.rec.ResponseFile)
+		}
+	}()
+	return l
+}
+
+func (l *asyncCallLogger) Record(rec CallRecord) {
+	if l == nil || l.logger == nil {
 		return
+	}
+	job := l.logger.indexRecord(rec)
+	if job == nil || job.call.S3Prefix == "" {
+		if l.OwnsResponseFile() {
+			removeArchivedResponseFile(rec.ResponseFile)
+		}
+		return
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.closed {
+		removeArchivedResponseFile(rec.ResponseFile)
+		log.Printf("WARN: llm_call_index %s s3 archive dropped: logger is closed", job.call.ID)
+		return
+	}
+	// Sending while holding the read lock deliberately applies backpressure.
+	// Close waits for this send, so the channel cannot close underneath it.
+	l.queue <- *job
+}
+
+func (l *asyncCallLogger) OwnsResponseFile() bool {
+	return l != nil && l.logger != nil && l.logger.db != nil && l.logger.store != nil
+}
+
+// Close stops accepting new archive jobs and drains every accepted job. It is
+// called only after http.Server.Shutdown has finished all request goroutines.
+func (l *asyncCallLogger) Close() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if !l.closed {
+		l.closed = true
+		close(l.queue)
+	}
+	l.mu.Unlock()
+	l.wg.Wait()
+}
+
+func removeArchivedResponseFile(path string) {
+	if path != "" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("WARN: response spool remove failed: %v", err)
+		}
+	}
+}
+
+func (l *gormCallLogger) Record(rec CallRecord) {
+	job := l.indexRecord(rec)
+	if job != nil && job.call.S3Prefix != "" {
+		l.archive(*job)
+	}
+}
+
+// indexRecord commits the slim row before any object write. Archive extraction
+// and all S3 operations are deliberately left to the returned job.
+func (l *gormCallLogger) indexRecord(rec CallRecord) *callArchiveJob {
+	if l == nil || l.db == nil {
+		return nil
 	}
 	now := l.now().UTC()
 	responseSize := rec.ResponseSize
@@ -204,16 +311,15 @@ func (l *gormCallLogger) Record(rec CallRecord) {
 	if l.store != nil {
 		call.S3Prefix = callObjectPrefix(now, call.ID)
 	}
-	// The index is deliberately committed first. Object storage must never be
-	// able to erase the queryable record of an upstream attempt.
 	if err := l.db.Create(&call).Error; err != nil {
 		log.Println("llm_call_index insert:", err)
-		return
+		return nil
 	}
-	if l.store == nil {
-		return
-	}
+	return &callArchiveJob{call: call, rec: rec}
+}
 
+func (l *gormCallLogger) archive(job callArchiveJob) {
+	call, rec := &job.call, job.rec
 	req, resp := rec.RequestJSON, rec.ResponseJSON
 	var reqFiles, respFiles []extractedFile
 	// Extraction still parses a complete JSON value. Very large transcripts are
@@ -232,14 +338,60 @@ func (l *gormCallLogger) Record(rec CallRecord) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultS3RequestTimeout)
 	defer cancel()
-	if err := l.storeCall(ctx, &call, rec, req, resp, files); err != nil {
-		// Do not include SDK error text here: providers format errors differently
-		// and an error must never be a credential-logging side channel.
-		log.Printf("llm_call_index %s s3 write failed; marked s3_missing", call.ID)
+	if err := l.storeCall(ctx, call, rec, req, resp, files); err != nil {
+		op, key, category := s3ArchiveErrorSummary(err)
+		log.Printf("WARN: llm_call_index %s s3 archive failed op=%s key=%q category=%s; marked s3_missing", call.ID, op, key, category)
 		if updateErr := l.db.Model(&LLMCallIndex{}).Where("id = ?", call.ID).UpdateColumn("s3_missing", true).Error; updateErr != nil {
 			log.Println("llm_call_index s3_missing update:", updateErr)
 		}
 	}
+}
+
+// s3ArchiveErrorSummary intentionally discards provider error messages. The
+// operation, internally generated key and coarse category are enough to triage
+// failures without logging credentials, presigned URLs or request metadata.
+func s3ArchiveErrorSummary(err error) (op, key, category string) {
+	op, key = "archive", "unknown"
+	var operationErr *s3OperationError
+	if errors.As(err, &operationErr) {
+		op, key = operationErr.op, operationErr.key
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		category = "timeout"
+	case errors.Is(err, context.Canceled):
+		category = "canceled"
+	default:
+		var apiErr smithy.APIError
+		var netErr net.Error
+		if errors.As(err, &apiErr) {
+			category = "api:" + safeS3LogToken(apiErr.ErrorCode())
+		} else if errors.As(err, &netErr) {
+			category = "network"
+		} else {
+			category = "storage"
+		}
+	}
+	return op, key, category
+}
+
+func safeS3LogToken(s string) string {
+	const maxTokenLen = 64
+	if len(s) > maxTokenLen {
+		s = s[:maxTokenLen]
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
 }
 
 func (l *gormCallLogger) storeCall(ctx context.Context, call *LLMCallIndex, rec CallRecord, req, resp []byte, files []extractedFile) error {

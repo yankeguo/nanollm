@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -47,6 +49,100 @@ func TestParseUsageJSONAnthropicCache(t *testing.T) {
 	require.Equal(t, int64(90), u.CacheRead)
 	require.Equal(t, int64(10), u.CacheCreation)
 	require.Equal(t, int64(120), u.Uncached)
+}
+
+func TestParseUsageJSONReaderEnvelopes(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "OpenAI chat", body: `{"model":"gpt-4o-mini","usage":{"prompt_tokens":11,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":4}}}`},
+		{name: "OpenAI flexible numbers", body: `{"usage":{"prompt_tokens":11.0,"completion_tokens":"7"}}`},
+		{name: "DeepSeek cache", body: `{"usage":{"prompt_tokens":50,"completion_tokens":8,"prompt_cache_hit_tokens":40,"prompt_cache_miss_tokens":10}}`},
+		{name: "Anthropic message", body: `{"type":"message_start","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":12,"cache_read_input_tokens":4,"cache_creation_input_tokens":1}}}`},
+		{name: "Anthropic cache creation detail", body: `{"usage":{"input_tokens":10,"output_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":3,"ephemeral_1h_input_tokens":4}}}`},
+		{name: "Responses completed", body: `{"type":"response.completed","response":{"model":"gpt-4o","output":[{"content":[{"text":"ok"}]}],"usage":{"input_tokens":9,"output_tokens":2,"input_tokens_details":{"cached_tokens":3}}}}`},
+		{name: "embeddings total only", body: `{"object":"list","usage":{"total_tokens":5}}`},
+		{name: "Bailian tongyi", body: `{"usage":{"input_tokens":903,"input_tokens_details":{"image_tokens":896,"text_tokens":7},"output_tokens":3,"total_tokens":906}}`},
+		{name: "Bailian qwen image tokens", body: `{"usage":{"input_tokens":43,"image_tokens":1247,"total_tokens":1290}}`},
+		{name: "Ollama flat usage", body: `{"model":"qwen3:8b","message":{"role":"assistant","content":"ok"},"done":true,"prompt_eval_count":26,"eval_count":7}`},
+		{name: "unknown fields and whitespace", body: " \n { \"unknown\" : [true, false, null, {\"text\":\"value\"}], \"usage\" : {\"prompt_tokens\":8,\"total_tokens\":8}, \"model\" : \"text-embedding-3-small\" } \n"},
+		{name: "null envelopes", body: `{"model":null,"message":null,"response":null,"usage":null,"prompt_tokens":null}`},
+		{name: "nested nulls", body: `{"message":{"model":null,"usage":null},"response":{"model":null,"usage":null}}`},
+		{name: "escaped keys and values", body: `{"mod\u0065l":"gpt\u002d4o","\u0075sage":{"prompt_tokens":"1\u0031","completion_tokens":7},"unknown":"quote\" slash\\ unicode\u0026"}`},
+		{name: "message primitive rejects envelope", body: `{"message":"primitive","usage":{"prompt_tokens":11}}`},
+		{name: "response primitive rejects envelope", body: `{"response":12,"usage":{"prompt_tokens":11}}`},
+		{name: "duplicate message merges object", body: `{"message":{"model":"claude-first","usage":{"input_tokens":2}},"message":{"usage":{"output_tokens":3}}}`},
+		{name: "duplicate message null resets", body: `{"message":{"model":"claude-first","usage":{"input_tokens":2}},"message":null,"message":{"usage":{"output_tokens":3}}}`},
+		{name: "duplicate response null resets", body: `{"response":{"model":"gpt-first","usage":{"input_tokens":2}},"response":null,"response":{"model":"gpt-second","usage":{"output_tokens":3}}}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			want := parseUsageJSON([]byte(tc.body))
+			got := parseUsageJSONReader(iotest.OneByteReader(strings.NewReader(tc.body)))
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestParseUsageJSONReaderLargeNestedEnvelopeFields(t *testing.T) {
+	large := strings.Repeat("x", maxUsageJSONValueBytes+1024)
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "Responses output",
+			body: `{"type":"response.completed","response":{"output":[{"content":[{"text":"` + large + `"}]}],"model":"gpt-4o","usage":{"input_tokens":9,"output_tokens":2,"input_tokens_details":{"cached_tokens":3}}}}`,
+		},
+		{
+			name: "Anthropic message content",
+			body: `{"type":"message_start","message":{"content":"` + large + `","model":"claude-sonnet-4-5","usage":{"input_tokens":12,"cache_read_input_tokens":4}}}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			want := parseUsageJSON([]byte(tc.body))
+			got := parseUsageJSONReader(strings.NewReader(tc.body))
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+type repeatedByteReader struct {
+	b byte
+}
+
+func (r repeatedByteReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = r.b
+	}
+	return len(p), nil
+}
+
+func TestParseUsageJSONReaderLargeUnknownFieldBoundedAlloc(t *testing.T) {
+	const bodySize = 64 << 20
+	prefix := `{"unknown":"`
+	suffix := `","model":"gpt-4o","usage":{"prompt_tokens":11,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":4}}}`
+	body := io.MultiReader(
+		strings.NewReader(prefix),
+		io.LimitReader(repeatedByteReader{b: 'x'}, int64(bodySize-len(prefix)-len(suffix))),
+		strings.NewReader(suffix),
+	)
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	u := parseUsageJSONReader(body)
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+
+	require.Equal(t, int64(11), u.Input)
+	require.Equal(t, int64(7), u.Output)
+	require.Equal(t, int64(4), u.CacheRead)
+	require.Equal(t, "gpt-4o", u.ResponseModel)
+	require.Less(t, allocated, uint64(16<<20), "64 MiB JSON allocated %d bytes while extracting usage", allocated)
+	t.Logf("64 MiB JSON usage extraction TotalAlloc delta: %d bytes", allocated)
 }
 
 func TestCopyAndScanSSE(t *testing.T) {

@@ -237,6 +237,60 @@ func TestS3ConfigValidationFailFast(t *testing.T) {
 	}
 }
 
+func TestS3ConfigPresignTTLRange(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		ttl     time.Duration
+		wantErr bool
+	}{
+		{name: "minimum", value: "1s", ttl: time.Second},
+		{name: "maximum", value: "168h", ttl: 168 * time.Hour},
+		{name: "below minimum", value: "500ms", ttl: 500 * time.Millisecond, wantErr: true},
+		{name: "above maximum", value: "14d", ttl: 14 * 24 * time.Hour, wantErr: true},
+		{name: "overflow", value: "200000d", ttl: time.Duration(1<<63 - 1), wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("YAML", func(t *testing.T) {
+				var cfg S3Config
+				err := yaml.Unmarshal([]byte("presign_ttl: "+tc.value), &cfg)
+				if tc.wantErr {
+					require.Error(t, err)
+					require.Contains(t, err.Error(), "s3.presign_ttl")
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.ttl, cfg.PresignTTL)
+			})
+			t.Run("env", func(t *testing.T) {
+				var cfg S3Config
+				err := cfg.applyEnv(lookupFrom(map[string]string{"S3_PRESIGN_TTL": tc.value}))
+				if tc.wantErr {
+					require.Error(t, err)
+					require.Contains(t, err.Error(), "S3_PRESIGN_TTL")
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.ttl, cfg.PresignTTL)
+			})
+			t.Run("validate", func(t *testing.T) {
+				cfg := S3Config{
+					Bucket: "bucket", Region: "region-1", AccessKeyID: "access",
+					SecretAccessKey: "secret", PresignTTL: tc.ttl,
+				}
+				err := cfg.validate()
+				if tc.wantErr {
+					require.Error(t, err)
+					require.Contains(t, err.Error(), "s3.presign_ttl")
+					return
+				}
+				require.NoError(t, err)
+			})
+		})
+	}
+}
+
 func TestS3ConfigRejectsInvalidEnvValues(t *testing.T) {
 	for key, value := range map[string]string{
 		"S3_USE_PATH_STYLE": "sometimes",

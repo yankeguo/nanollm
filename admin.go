@@ -2,13 +2,11 @@ package main
 
 import (
 	"errors"
-	"html/template"
 	"io"
 	"log"
 	"math"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -261,111 +259,4 @@ func (s *Server) handleAdminFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, url, http.StatusFound)
-}
-
-func tokenBarPct(part, total int64) int64 {
-	if total <= 0 {
-		return 0
-	}
-	pct := part * 100 / total
-	if pct < 0 {
-		return 0
-	}
-	if pct > 100 {
-		return 100
-	}
-	return pct
-}
-
-// inputBar renders the cached share of an input token total as a small
-// proportion bar (amber cached over the blue uncached track, matching the
-// usage chart) plus a "N cached · P%" caption. The bar length represents the
-// full input, so cache reads as a slice of it.
-func inputBar(input, cache int64) template.HTML {
-	pct := tokenBarPct(cache, input)
-	return template.HTML(`<div class="inbar"><i style="width:` + strconv.FormatInt(pct, 10) +
-		`%"></i></div><div class="sub">` + formatInt64(cache) + ` cached · ` + strconv.FormatInt(pct, 10) + `%</div>`)
-}
-
-// statusClass picks the badge color for an upstream HTTP status: green for
-// 2xx, red for anything else that got a response, muted when the provider was
-// never reached (status 0). Returns the badge variant classes from main.css.
-func statusClass(status int) string {
-	switch {
-	case status == 0:
-		return "badge-muted"
-	case status >= 200 && status < 300:
-		return "badge-ok"
-	default:
-		return "badge-err"
-	}
-}
-
-// callErrorClass colors the error indicator/text: muted for a client cancel
-// after a 2xx, red otherwise. Returns Tailwind text color classes.
-func callErrorClass(status int, err string) string {
-	if err == "" {
-		return ""
-	}
-	if err == errCanceled && status >= 200 && status < 300 {
-		return "text-zinc-500"
-	}
-	return "text-red-400"
-}
-
-func formatNum(n any) string {
-	switch t := n.(type) {
-	case int:
-		return formatInt64(int64(t))
-	case int64:
-		return formatInt64(t)
-	case uint64:
-		return commaDigits(strconv.FormatUint(t, 10))
-	default:
-		return ""
-	}
-}
-
-func formatInt64(v int64) string {
-	s := strconv.FormatInt(v, 10)
-	if s[0] == '-' {
-		return "-" + commaDigits(s[1:])
-	}
-	return commaDigits(s)
-}
-
-func formatMs(ms int64) string {
-	if ms <= 0 {
-		return "—"
-	}
-	if ms < 1000 {
-		return strconv.FormatInt(ms, 10) + "ms"
-	}
-	return strconv.FormatFloat(float64(ms)/1000, 'f', 2, 64) + "s"
-}
-
-func formatSpeed(v float64) string {
-	if v <= 0 {
-		return "—"
-	}
-	return strconv.FormatFloat(v, 'f', 1, 64) + " tok/s"
-}
-
-func commaDigits(s string) string {
-	n := len(s)
-	if n <= 3 {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(n + n/3)
-	rem := n % 3
-	if rem == 0 {
-		rem = 3
-	}
-	b.WriteString(s[:rem])
-	for i := rem; i < n; i += 3 {
-		b.WriteByte(',')
-		b.WriteString(s[i : i+3])
-	}
-	return b.String()
 }

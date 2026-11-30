@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -209,7 +211,14 @@ func TestGormCallLoggerWritesSlimIndexAndS3Objects(t *testing.T) {
 func TestGormCallLoggerS3FailureKeepsIndexAndOutcome(t *testing.T) {
 	db := openCallLoggerTestDB(t)
 	store := newFakeCallDetailStore()
-	store.putJSONErr = fmt.Errorf("simulated outage")
+	store.putJSONErr = &s3OperationError{
+		op: "PutObject", key: "calls/test/request.json",
+		err: fmt.Errorf("simulated outage X-Amz-Signature=do-not-log secret=do-not-log"),
+	}
+	var logs bytes.Buffer
+	previousLogWriter := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(previousLogWriter)
 	logger := newGormCallLogger(db, store)
 	logger.now = func() time.Time { return time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC) }
 	logger.Record(CallRecord{
@@ -220,6 +229,11 @@ func TestGormCallLoggerS3FailureKeepsIndexAndOutcome(t *testing.T) {
 	require.NoError(t, db.First(&call).Error)
 	require.True(t, call.S3Missing)
 	require.Empty(t, call.Error, "storage failure must not reclassify a successful upstream call")
+	require.Contains(t, logs.String(), "op=PutObject")
+	require.Contains(t, logs.String(), `key="calls/test/request.json"`)
+	require.Contains(t, logs.String(), "category=storage")
+	require.NotContains(t, logs.String(), "do-not-log")
+	require.NotContains(t, logs.String(), "X-Amz-Signature")
 	clause, args := outcomeSQL("ok")
 	var okCount int64
 	require.NoError(t, db.Model(&LLMCallIndex{}).Where(clause, args...).Count(&okCount).Error)
@@ -245,4 +259,101 @@ func TestGormCallLoggerWithoutS3WritesOnlyIndex(t *testing.T) {
 	require.Empty(t, call.S3Prefix)
 	require.False(t, call.S3Missing)
 	require.Zero(t, call.FileCount)
+}
+
+func TestAsyncCallLoggerReturnsBeforeS3AndCloseDrains(t *testing.T) {
+	db := openCallLoggerTestDB(t)
+	store := newFakeCallDetailStore()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	store.onPutJSON = func(key string) {
+		if strings.HasSuffix(key, "/request.json") {
+			once.Do(func() { close(entered) })
+			<-release
+		}
+	}
+	logger := newAsyncGormCallLoggerQueue(db, store, 1)
+	responseFile, err := os.CreateTemp(t.TempDir(), "response-*.json")
+	require.NoError(t, err)
+	_, err = responseFile.WriteString(`{"ok":true}`)
+	require.NoError(t, err)
+	require.NoError(t, responseFile.Close())
+
+	returned := make(chan struct{})
+	go func() {
+		logger.Record(CallRecord{
+			Model: "fast", ResponseMode: responseModeJSON, HTTPStatus: 200,
+			RequestJSON: []byte(`{"model":"fast"}`), ResponseFile: responseFile.Name(),
+			ResponseSize: int64(len(`{"ok":true}`)),
+		})
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("Record blocked behind object storage")
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("archive worker did not start")
+	}
+	_, err = os.Stat(responseFile.Name())
+	require.NoError(t, err, "worker owns the spool until archiving finishes")
+	close(release)
+	logger.Close()
+	_, err = os.Stat(responseFile.Name())
+	require.ErrorIs(t, err, os.ErrNotExist)
+	var call LLMCallIndex
+	require.NoError(t, db.First(&call).Error)
+	require.False(t, call.S3Missing)
+	require.Contains(t, store.objects, call.S3Prefix+"/response.json")
+	require.Contains(t, store.objects, call.S3Prefix+"/meta.json")
+	logger.Close() // idempotent
+}
+
+func TestAsyncCallLoggerBoundedQueueAppliesBackpressure(t *testing.T) {
+	db := openCallLoggerTestDB(t)
+	store := newFakeCallDetailStore()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	store.onPutJSON = func(key string) {
+		if strings.HasSuffix(key, "/request.json") {
+			once.Do(func() { close(entered) })
+			<-release
+		}
+	}
+	logger := newAsyncGormCallLoggerQueue(db, store, 1)
+	record := func() {
+		logger.Record(CallRecord{Model: "fast", ResponseMode: responseModeJSON, RequestJSON: []byte(`{"model":"fast"}`)})
+	}
+	record()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("archive worker did not occupy the worker")
+	}
+	record() // fills the single waiting slot
+	thirdReturned := make(chan struct{})
+	go func() {
+		record()
+		close(thirdReturned)
+	}()
+	select {
+	case <-thirdReturned:
+		t.Fatal("third Record bypassed the bounded queue")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-thirdReturned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("third Record remained blocked after the worker drained")
+	}
+	logger.Close()
+	var count int64
+	require.NoError(t, db.Model(&LLMCallIndex{}).Count(&count).Error)
+	require.Equal(t, int64(3), count)
 }

@@ -158,7 +158,7 @@ models:
 | `s3.use_path_style` | no | Path-style bucket addressing; normally `true` for MinIO, default `false` |
 | `s3.public_read` | no | `true` emits unsigned public attachment/body URLs (public CDN or public-read object policy required); `false` presigns GET URLs (default) |
 | `s3.detail_proxy` | no | `false` (default) gives browsers direct request/response URLs; `true` streams bodies through cookie-authenticated root `/calls/{id}/request` and `/calls/{id}/response`. Use only when CORS cannot be configured |
-| `s3.presign_ttl` | no | Positive Go duration or `Nd`; default `168h` (7 days) |
+| `s3.presign_ttl` | no | Go duration or `Nd` in the SigV4 range **1s through 168h (7 days), inclusive**; default `168h` |
 | `s3.gzip_threshold` | no | Uncompressed JSON byte count at which gzip is used; default `1048576` (1 MiB), `0` disables gzip |
 | `s3.prefix` | no | Clean relative key prefix prepended to every object; empty stores at `calls/...` and `files/...` |
 | `admin.username` | yes | Admin UI login name |
@@ -322,13 +322,13 @@ nanollm/files/<sha256>
 
 The general forms are `<prefix>/calls/yyyy/mm/dd/ULID/{request.json,response.json,meta.json}`, `<prefix>/calls/yyyy/mm/dd/ULID/files/{seq:03d}-{sha256}-{attachment-name}`, and `<prefix>/files/{sha256}`.
 
-- `request.json` and `response.json` are archived transcripts; empty bodies have no corresponding object. SSE/NDJSON transcripts are JSON strings with logging-only delta coalescing.
+- `request.json` and `response.json` are archived transcripts; empty bodies have no corresponding object. SSE transcripts are JSON strings with logging-only delta coalescing; NDJSON transcripts are JSON strings copied raw without delta coalescing.
 - Each per-call `files/{seq}-{sha}-{name}` object is a **JSON descriptor**, not attachment bytes. It records `sha256`, `mime_type`, `size`, `name`, `key`, and `file_key`.
 - Real attachment bytes exist only at content-addressed **`files/{sha256}`** and are deduplicated across calls. The per-call descriptor points to that object. There is no reference count or application garbage collector.
 - `meta.json` contains the slim `call` plus its `files` descriptors and is written last as the call-level manifest/commit mark. A failed earlier write can leave partial objects.
 - Multimodal base64 is replaced by `<file:{sha256}>` only in the archived JSON copy. Data URLs, Anthropic base64 sources, OpenAI audio/`b64_json`, and System One image assets are supported. Bodies larger than 16 MiB skip extraction; an individual decoded file larger than 16 MiB remains inline in the archive.
 
-JSON uploads use S3 `PutObject` streaming. Request/response JSON at or above `gzip_threshold` is compressed through a streaming pipe; the default threshold is **1 MiB**, and **0 disables gzip**. Responses larger than 16 MiB spill from the in-memory log to a mode-0600 temporary file and are uploaded **in full**, not truncated. SSE/NDJSON files are encoded as JSON strings in a streaming pass, and the temporary file is removed after the synchronous archive attempt. Large JSON usage fields are decoded from the file rather than reading the whole response back into memory.
+JSON uploads use S3 `PutObject` streaming. Request/response JSON at or above `gzip_threshold` is compressed through a streaming pipe; the default threshold is **1 MiB**, and **0 disables gzip**. Responses larger than 16 MiB spill from the in-memory log to a mode-0600 temporary file and are uploaded **in full**, not truncated. SSE/NDJSON files are encoded as JSON strings in a streaming pass. The slim index is committed synchronously, then object archiving runs on a single worker with a 64-call bounded queue; a full queue applies backpressure, and graceful shutdown drains accepted jobs after in-flight requests finish. The worker removes the spool file after its archive attempt. Large JSON usage fields are scanned incrementally from the file rather than reading the whole response back into memory.
 
 Unknown-length, non-seekable upload streams are measured through a temporary file so providers that require `Content-Length` (including MinIO) accept them; this does not buffer the body in memory and the file is removed after the request. Unknown-length JSON is measured before applying the gzip threshold, so small streams are not compressed unconditionally.
 
@@ -339,8 +339,8 @@ Compressed JSON has `Content-Type: application/json` and `Content-Encoding: gzip
 ### Write order, degradation, and read errors
 
 1. The slim index is committed first so object storage cannot erase evidence of an upstream attempt.
-2. Attachments and detail objects are then written, with `meta.json` last.
-3. Any S3 write failure logs a redacted message and sets `s3_missing=true`. It does **not** populate or replace the upstream `error`, does not change `http_status` or Usage outcome filters, and does not change the LLM client response. There is no application-level backfill after a failed archive.
+2. The bounded asynchronous archive worker then writes attachments and detail objects, with `meta.json` last.
+3. Any S3 write failure logs the operation, object key, and a sanitized error category (never the raw SDK message or a presigned URL) and sets `s3_missing=true`. It does **not** populate or replace the upstream `error`, does not change `http_status` or Usage outcome filters, and does not change the LLM client response. There is no application-level backfill after a failed archive.
 
 If S3 is completely unconfigured, startup logs a WARN and nanollm remains available: proxying, Usage, and Calls indexes work, but only slim rows are written and details/attachments are unavailable. MySQL is still required. In contrast, a partially configured or invalid enabled S3 block fails fast at startup.
 
@@ -380,7 +380,7 @@ Generic variables (including the two S3-only additions `S3_PREFIX` and `S3_GZIP_
 | `S3_USE_PATH_STYLE` | `s3.use_path_style`; boolean |
 | `S3_PUBLIC_READ` | `s3.public_read`; boolean |
 | `S3_DETAIL_PROXY` | `s3.detail_proxy`; boolean, default `false`; opt-in streaming request/response proxy. This variable alone does not enable S3 |
-| `S3_PRESIGN_TTL` | `s3.presign_ttl`; positive Go duration or `Nd` |
+| `S3_PRESIGN_TTL` | `s3.presign_ttl`; Go duration or `Nd`, from 1s through 168h inclusive |
 | `S3_PREFIX` | `s3.prefix` |
 | `S3_GZIP_THRESHOLD` | `s3.gzip_threshold`; non-negative byte count |
 
@@ -413,7 +413,7 @@ If both endpoints are empty for AWS, the fallback public endpoint is `https://s3
 
 Signing and public access depend on the selected mode:
 
-- `public_read=false` (default) uses presigned GET URLs with `presign_ttl`, default **7 days**. Treat them as temporary bearer credentials.
+- `public_read=false` (default) uses presigned GET URLs with `presign_ttl`, default **7 days**; values must be between **1 second and 7 days inclusive** to satisfy SigV4. Treat them as temporary bearer credentials.
 - Without a base URL, the independent public S3 client presigns `GetObject` for the bucket/key against `public_endpoint`. **Never sign through the internal endpoint and replace the host afterward**; SigV4 covers the host.
 - With `public_base_url` and `public_read=false`, nanollm applies AWS SigV4 directly to the exact **`<base>/<objectKey>`** request. Scheme, host, port, and path remain unchanged during and after signing, and **no bucket is added**. Use this only when the base itself is an S3-compatible endpoint that accepts SigV4 for that precise host/path; an ordinary CDN will not validate this signature.
 - With `public_base_url` and `public_read=true`, nanollm returns an unsigned direct URL, intended for a public CDN/custom domain. Configure the CDN to make `<base>/<objectKey>` resolve to the same bucket key; the bucket itself need not be public when the CDN uses authenticated origin access.

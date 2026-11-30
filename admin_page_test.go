@@ -97,7 +97,16 @@ func TestAdminEntryAssetsResolveEmbeddedBuild(t *testing.T) {
 		"calls-callsHash.js", "usage-usageHash.js", "detail-detailHash.js",
 		"login-loginHash.js", "main-mainHash.css",
 	}
-	for _, entry := range []string{"calls", "usage", "detail", "login"} {
+	entries := []string{"calls", "usage", "detail", "login"}
+	for _, entry := range entries {
+		if matchAsset(staticFiles, entry, "js") == "" {
+			t.Skipf("web/dist has no hashed %s JS asset; run `cd web && bun run build` before go test", entry)
+		}
+	}
+	if matchAsset(staticFiles, "main", "css") == "" {
+		t.Skip("web/dist has no hashed main CSS asset; run `cd web && bun run build` before go test")
+	}
+	for _, entry := range entries {
 		expected := entry + "-" + entry + "Hash.js"
 		require.Equal(t, expected, matchAsset(files, entry, "js"))
 		asset := jsAsset(entry)

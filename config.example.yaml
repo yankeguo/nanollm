@@ -23,6 +23,7 @@ mysql:
 #   # true streams them through GET /calls/{id}/request|response instead. Enable
 #   # only when browser CORS cannot be configured; this uses nanollm bandwidth.
 #   detail_proxy: false
+#   # SigV4 expiry: minimum 1s, maximum 168h (7 days), inclusive.
 #   presign_ttl: 168h
 #   # request/response/meta JSON at or above this byte count is gzip-compressed;
 #   # 0 disables compression. Objects larger than 1 MiB use streaming uploads.

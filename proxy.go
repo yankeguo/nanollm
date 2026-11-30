@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -340,11 +341,12 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 
 	if isCatastrophic(nil, resp.StatusCode) {
 		body, _ := io.ReadAll(io.LimitReader(bodyReader, maxStatusBlob))
-		if !bodyReader.first.IsZero() {
-			rec.TTFBMs = max(1, bodyReader.first.Sub(sentAt).Milliseconds())
+		first, size := bodyReader.snapshot()
+		if !first.IsZero() {
+			rec.TTFBMs = max(1, first.Sub(sentAt).Milliseconds())
 		}
 		rec.ResponseJSON = encodeResponseBlob(body, sse)
-		rec.ResponseSize = bodyReader.size
+		rec.ResponseSize = size
 		rec.Error = "upstream status " + resp.Status
 		p.logCall(rec)
 		return fmt.Errorf("upstream status %s", resp.Status)
@@ -384,6 +386,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 		_, err = io.Copy(io.MultiWriter(w, buf), bodyReader)
 	}
 	buf.finish()
+	// A keepalive/write failure may have interrupted the copy. Closing the body
+	// is idempotent and pumpStream has already joined any asynchronous read.
+	_ = resp.Body.Close()
 	if !sse && !ndjson {
 		if buf.path == "" {
 			usage = parseUsageJSON(buf.Bytes())
@@ -392,8 +397,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 			_ = file.Close()
 		}
 	}
-	if !bodyReader.first.IsZero() {
-		rec.TTFBMs = max(1, bodyReader.first.Sub(sentAt).Milliseconds())
+	first, size := bodyReader.snapshot()
+	if !first.IsZero() {
+		rec.TTFBMs = max(1, first.Sub(sentAt).Milliseconds())
 	}
 	if (sse || ndjson) && !firstToken.IsZero() {
 		rec.FirstTokenMs = max(1, firstToken.Sub(sentAt).Milliseconds())
@@ -410,7 +416,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 			rec.OutputSpeed = float64(usage.Output) / elapsed.Seconds()
 		}
 	}
-	rec.ResponseSize = bodyReader.size
+	rec.ResponseSize = size
 	if buf.err != nil {
 		rec.ResponseLogError = buf.err.Error()
 	}
@@ -427,6 +433,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 		rec.Error = copyErrText(err)
 	}
 	p.logCall(rec)
+	if owner, ok := p.Logger.(interface{ OwnsResponseFile() bool }); ok && owner.OwnsResponseFile() {
+		buf.release()
+	}
 	return err
 }
 
@@ -468,6 +477,7 @@ func (w flushWriter) Write(p []byte) (int, error) {
 // It measures TTFB independently of the streaming first-token signal.
 type firstReadReader struct {
 	r     io.Reader
+	mu    sync.Mutex
 	first time.Time
 	size  int64
 }
@@ -475,12 +485,29 @@ type firstReadReader struct {
 func (f *firstReadReader) Read(p []byte) (int, error) {
 	n, err := f.r.Read(p)
 	if n > 0 {
+		f.mu.Lock()
 		f.size += int64(n)
 		if f.first.IsZero() {
 			f.first = time.Now()
 		}
+		f.mu.Unlock()
 	}
 	return n, err
+}
+
+func (f *firstReadReader) snapshot() (time.Time, int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.first, f.size
+}
+
+// Close lets pumpStream cancel and join an in-flight read when a downstream
+// keepalive write fails. The wrapped upstream body is an io.ReadCloser.
+func (f *firstReadReader) Close() error {
+	if closer, ok := f.r.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 func hopByHop(h http.Header) map[string]bool {

@@ -243,11 +243,473 @@ func parseUsageJSON(body []byte) tokenUsage {
 	return resp.tokenUsage()
 }
 
-// parseUsageJSONReader decodes only usage-bearing fields, allowing a large
-// spooled JSON response to be inspected without reading the whole body.
+const (
+	maxUsageJSONValueBytes = 1 << 20
+	maxUsageJSONKeyBytes   = 256
+	maxUsageJSONDepth      = 128
+)
+
+var errInvalidUsageJSON = errors.New("invalid usage JSON")
+
+// usageJSONScanner is a small, allocation-bounded JSON lexer. Unknown values
+// are validated and skipped without being accumulated; only usage-bearing
+// values are captured, with a hard cap, for encoding/json to decode.
+type usageJSONScanner struct {
+	r       io.Reader
+	buf     []byte
+	off     int
+	pending error
+	value   []byte
+	key     []byte
+}
+
+func (s *usageJSONScanner) readByte() (byte, error) {
+	for s.off >= len(s.buf) {
+		if s.pending != nil {
+			return 0, s.pending
+		}
+		n, err := s.r.Read(s.buf[:cap(s.buf)])
+		if n > 0 {
+			s.buf = s.buf[:n]
+			s.off = 0
+			s.pending = err
+			break
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.ErrNoProgress
+	}
+	c := s.buf[s.off]
+	s.off++
+	return c, nil
+}
+
+func (s *usageJSONScanner) unreadByte() {
+	s.off--
+}
+
+func (s *usageJSONScanner) nextNonSpace() (byte, error) {
+	for {
+		c, err := s.readByte()
+		if err != nil {
+			return 0, err
+		}
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			continue
+		}
+		return c, nil
+	}
+}
+
+func appendUsageJSONByte(dst []byte, c byte, collect bool, limit int) ([]byte, error) {
+	if !collect {
+		return dst, nil
+	}
+	if len(dst) >= limit {
+		return nil, errInvalidUsageJSON
+	}
+	return append(dst, c), nil
+}
+
+// scanString scans the bytes after an opening quote. When collect is true the
+// returned bytes include both quotes, ready for json.Unmarshal.
+func (s *usageJSONScanner) scanString(dst []byte, collect bool, limit int) ([]byte, error) {
+	var err error
+	for {
+		c, readErr := s.readByte()
+		if readErr != nil {
+			return nil, readErr
+		}
+		dst, err = appendUsageJSONByte(dst, c, collect, limit)
+		if err != nil {
+			return nil, err
+		}
+		switch c {
+		case '"':
+			return dst, nil
+		case '\\':
+			escape, readErr := s.readByte()
+			if readErr != nil {
+				return nil, readErr
+			}
+			dst, err = appendUsageJSONByte(dst, escape, collect, limit)
+			if err != nil {
+				return nil, err
+			}
+			switch escape {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			case 'u':
+				for i := 0; i < 4; i++ {
+					hex, readErr := s.readByte()
+					if readErr != nil {
+						return nil, readErr
+					}
+					if !((hex >= '0' && hex <= '9') || (hex >= 'a' && hex <= 'f') || (hex >= 'A' && hex <= 'F')) {
+						return nil, errInvalidUsageJSON
+					}
+					dst, err = appendUsageJSONByte(dst, hex, collect, limit)
+					if err != nil {
+						return nil, err
+					}
+				}
+			default:
+				return nil, errInvalidUsageJSON
+			}
+		default:
+			if c < 0x20 {
+				return nil, errInvalidUsageJSON
+			}
+		}
+	}
+}
+
+func (s *usageJSONScanner) scanPrimitive(first byte, dst []byte, collect bool, limit int) ([]byte, error) {
+	var err error
+	dst, err = appendUsageJSONByte(dst, first, collect, limit)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		c, readErr := s.readByte()
+		if readErr == io.EOF {
+			return dst, nil
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		switch c {
+		case ' ', '\t', '\r', '\n', ',', '}', ']':
+			s.unreadByte()
+			return dst, nil
+		}
+		dst, err = appendUsageJSONByte(dst, c, collect, limit)
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+// scanValue validates one complete JSON value. If collect is false, strings and
+// containers occupy no additional memory and only a small primitive buffer is
+// used to validate numbers and literals.
+func (s *usageJSONScanner) scanValue(depth int, dst []byte, collect bool, limit int) ([]byte, error) {
+	if depth > maxUsageJSONDepth {
+		return nil, errInvalidUsageJSON
+	}
+	c, err := s.nextNonSpace()
+	if err != nil {
+		return nil, err
+	}
+	dst, err = appendUsageJSONByte(dst, c, collect, limit)
+	if err != nil {
+		return nil, err
+	}
+	switch c {
+	case '"':
+		return s.scanString(dst, collect, limit)
+	case '{':
+		for {
+			c, err = s.nextNonSpace()
+			if err != nil {
+				return nil, err
+			}
+			dst, err = appendUsageJSONByte(dst, c, collect, limit)
+			if err != nil {
+				return nil, err
+			}
+			if c == '}' {
+				return dst, nil
+			}
+			if c != '"' {
+				return nil, errInvalidUsageJSON
+			}
+			dst, err = s.scanString(dst, collect, limit)
+			if err != nil {
+				return nil, err
+			}
+			c, err = s.nextNonSpace()
+			if err != nil || c != ':' {
+				return nil, errInvalidUsageJSON
+			}
+			dst, err = appendUsageJSONByte(dst, c, collect, limit)
+			if err != nil {
+				return nil, err
+			}
+			dst, err = s.scanValue(depth+1, dst, collect, limit)
+			if err != nil {
+				return nil, err
+			}
+			c, err = s.nextNonSpace()
+			if err != nil {
+				return nil, err
+			}
+			dst, err = appendUsageJSONByte(dst, c, collect, limit)
+			if err != nil {
+				return nil, err
+			}
+			if c == '}' {
+				return dst, nil
+			}
+			if c != ',' {
+				return nil, errInvalidUsageJSON
+			}
+		}
+	case '[':
+		for {
+			c, err = s.nextNonSpace()
+			if err != nil {
+				return nil, err
+			}
+			if c == ']' {
+				dst, err = appendUsageJSONByte(dst, c, collect, limit)
+				return dst, err
+			}
+			s.unreadByte()
+			dst, err = s.scanValue(depth+1, dst, collect, limit)
+			if err != nil {
+				return nil, err
+			}
+			c, err = s.nextNonSpace()
+			if err != nil {
+				return nil, err
+			}
+			dst, err = appendUsageJSONByte(dst, c, collect, limit)
+			if err != nil {
+				return nil, err
+			}
+			if c == ']' {
+				return dst, nil
+			}
+			if c != ',' {
+				return nil, errInvalidUsageJSON
+			}
+		}
+	default:
+		if collect {
+			return s.scanPrimitive(c, dst[:len(dst)-1], true, limit)
+		}
+		// Even an unknown primitive needs syntax validation. JSON numbers and
+		// literals are tiny in real responses; cap pathological values rather
+		// than allowing an unbounded scratch buffer.
+		s.value = s.value[:0]
+		s.value, err = s.scanPrimitive(c, s.value, true, 128)
+		if err != nil || !json.Valid(s.value) {
+			return nil, errInvalidUsageJSON
+		}
+		return dst, nil
+	}
+}
+
+func (s *usageJSONScanner) decodeValue(dst any) error {
+	var err error
+	s.value = s.value[:0]
+	s.value, err = s.scanValue(0, s.value, true, maxUsageJSONValueBytes)
+	if err != nil || !json.Valid(s.value) {
+		return errInvalidUsageJSON
+	}
+	return json.Unmarshal(s.value, dst)
+}
+
+// scanNestedUsage incrementally scans message/response. Their output/content
+// fields can be arbitrarily large, so only model and usage are decoded; every
+// other value is validated and skipped just like an unknown top-level field.
+func (s *usageJSONScanner) scanNestedUsage(dst **nestedUsage) error {
+	c, err := s.nextNonSpace()
+	if err != nil {
+		return err
+	}
+	if c == 'n' {
+		s.value = s.value[:0]
+		s.value, err = s.scanPrimitive(c, s.value, true, 4)
+		if err != nil || string(s.value) != "null" {
+			return errInvalidUsageJSON
+		}
+		*dst = nil
+		return nil
+	}
+	if c != '{' {
+		return errInvalidUsageJSON
+	}
+	nested := *dst
+	if nested == nil {
+		nested = new(nestedUsage)
+		*dst = nested
+	}
+	for {
+		c, err = s.nextNonSpace()
+		if err != nil {
+			return err
+		}
+		if c == '}' {
+			return nil
+		}
+		if c != '"' {
+			return errInvalidUsageJSON
+		}
+		s.key = s.key[:0]
+		s.key = append(s.key, '"')
+		s.key, err = s.scanString(s.key, true, maxUsageJSONKeyBytes)
+		if err != nil {
+			return err
+		}
+		var key string
+		if json.Unmarshal(s.key, &key) != nil {
+			return errInvalidUsageJSON
+		}
+		c, err = s.nextNonSpace()
+		if err != nil || c != ':' {
+			return errInvalidUsageJSON
+		}
+
+		switch key {
+		case "model":
+			err = s.decodeValue(&nested.Model)
+		case "usage":
+			err = s.decodeValue(&nested.Usage)
+		default:
+			s.value = s.value[:0]
+			_, err = s.scanValue(0, nil, false, 0)
+		}
+		if err != nil {
+			return err
+		}
+
+		c, err = s.nextNonSpace()
+		if err != nil {
+			return err
+		}
+		if c == '}' {
+			return nil
+		}
+		if c != ',' {
+			return errInvalidUsageJSON
+		}
+	}
+}
+
+func (s *usageJSONScanner) scanEnvelope(resp *usageEnvelope) error {
+	for {
+		c, err := s.nextNonSpace()
+		if err != nil {
+			return err
+		}
+		if c == '}' {
+			return nil
+		}
+		if c != '"' {
+			return errInvalidUsageJSON
+		}
+		s.key = s.key[:0]
+		s.key = append(s.key, '"')
+		s.key, err = s.scanString(s.key, true, maxUsageJSONKeyBytes)
+		if err != nil {
+			return err
+		}
+		var key string
+		if json.Unmarshal(s.key, &key) != nil {
+			return errInvalidUsageJSON
+		}
+		c, err = s.nextNonSpace()
+		if err != nil || c != ':' {
+			return errInvalidUsageJSON
+		}
+
+		var dst any
+		var nested **nestedUsage
+		switch key {
+		case "model":
+			dst = &resp.Model
+		case "usage":
+			dst = &resp.Usage
+		case "message":
+			nested = &resp.Message
+		case "response":
+			nested = &resp.Response
+		case "prompt_tokens":
+			dst = &resp.PromptTokens
+		case "completion_tokens":
+			dst = &resp.CompletionTokens
+		case "total_tokens":
+			dst = &resp.TotalTokens
+		case "input_tokens":
+			dst = &resp.InputTokens
+		case "output_tokens":
+			dst = &resp.OutputTokens
+		case "cached_tokens":
+			dst = &resp.CachedTokens
+		case "cache_read_input_tokens":
+			dst = &resp.CacheReadInputTokens
+		case "cache_creation_input_tokens":
+			dst = &resp.CacheCreationInputTokens
+		case "prompt_cache_hit_tokens":
+			dst = &resp.PromptCacheHitTokens
+		case "prompt_cache_miss_tokens":
+			dst = &resp.PromptCacheMissTokens
+		case "prompt_eval_count":
+			dst = &resp.PromptEvalCount
+		case "eval_count":
+			dst = &resp.EvalCount
+		case "image_tokens":
+			dst = &resp.ImageTokens
+		case "prompt_tokens_details":
+			dst = &resp.PromptTokensDetails
+		case "input_tokens_details":
+			dst = &resp.InputTokensDetails
+		case "cache_creation":
+			dst = &resp.CacheCreation
+		}
+		if nested != nil {
+			if err := s.scanNestedUsage(nested); err != nil {
+				return err
+			}
+		} else if dst != nil {
+			if err := s.decodeValue(dst); err != nil {
+				return err
+			}
+		} else {
+			s.value = s.value[:0]
+			if _, err := s.scanValue(0, nil, false, 0); err != nil {
+				return err
+			}
+		}
+
+		c, err = s.nextNonSpace()
+		if err != nil {
+			return err
+		}
+		if c == '}' {
+			return nil
+		}
+		if c != ',' {
+			return errInvalidUsageJSON
+		}
+	}
+}
+
+// parseUsageJSONReader incrementally inspects a spooled JSON response. Its
+// read buffer and captured usage values are bounded independently of the body
+// size, so a huge unknown string never becomes a Go string or decoder buffer.
 func parseUsageJSONReader(body io.Reader) tokenUsage {
+	s := usageJSONScanner{r: body, buf: make([]byte, 0, 32*1024)}
 	var resp usageEnvelope
-	if err := json.NewDecoder(body).Decode(&resp); err != nil {
+	c, err := s.nextNonSpace()
+	if err != nil {
+		return tokenUsage{}
+	}
+	if c == '{' {
+		err = s.scanEnvelope(&resp)
+	} else if c == 'n' {
+		s.value = s.value[:0]
+		s.value, err = s.scanPrimitive(c, s.value, true, 4)
+		if err == nil && string(s.value) != "null" {
+			err = errInvalidUsageJSON
+		}
+	} else {
+		err = errInvalidUsageJSON
+	}
+	if err != nil {
 		return tokenUsage{}
 	}
 	return resp.tokenUsage()
@@ -430,6 +892,14 @@ func pumpStream(dst, ping io.Writer, src io.Reader, keepalive time.Duration, sca
 			startRead()
 		case <-ticker.C:
 			if _, err := ping.Write([]byte(sseComment)); err != nil {
+				// A read goroutine is outstanding. Close the upstream body to
+				// unblock it, then join it before the caller inspects counters or
+				// returns the body to net/http. For a non-closer, waiting is the
+				// only way to avoid abandoning the goroutine.
+				if closer, ok := src.(io.Closer); ok {
+					_ = closer.Close()
+				}
+				<-readc
 				return err
 			}
 		}

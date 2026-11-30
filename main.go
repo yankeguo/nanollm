@@ -55,9 +55,12 @@ func main() {
 		log.Print("WARN: s3 is not configured; call details and attachments are disabled, slim MySQL indexes remain available")
 	}
 
+	callLogger := newAsyncGormCallLogger(db, detailStore)
+	defer callLogger.Close()
+
 	srv := &http.Server{
 		Addr:              listen,
-		Handler:           NewServer(cfg, newGormCallLogger(db, detailStore), db, detailStore).Handler(),
+		Handler:           NewServer(cfg, callLogger, db, detailStore).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}

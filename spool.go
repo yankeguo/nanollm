@@ -71,6 +71,14 @@ func (s *callLogSpool) finish() {
 	}
 }
 
+// release transfers ownership of the on-disk response to an asynchronous
+// archive worker. The worker knows the path through CallRecord.ResponseFile;
+// the request-side spool must no longer remove it.
+func (s *callLogSpool) release() {
+	s.finish()
+	s.path = ""
+}
+
 func (s *callLogSpool) remove() {
 	s.finish()
 	if s.path != "" {

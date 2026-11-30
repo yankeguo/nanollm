@@ -146,13 +146,26 @@ func queryFilterOptions(db *gorm.DB, f adminFilter) (filterOptions, error) {
 }
 
 func queryDistinct(db *gorm.DB, f adminFilter, col string) ([]string, error) {
+	var windowIndex string
 	switch col {
-	case "model", "provider", "api_key_name":
+	case "model":
+		windowIndex = "idx_llm_call_index_created_model"
+	case "provider":
+		windowIndex = "idx_llm_call_index_created_provider"
+	case "api_key_name":
+		windowIndex = "idx_llm_call_index_created_api_key"
 	default:
 		return nil, nil
 	}
+	q := db.Model(&LLMCallIndex{})
+	if f.Bounded && db.Dialector.Name() == "mysql" {
+		// Without a covering window index MySQL may prefer the dimension index
+		// to avoid filesort and filter almost the whole table by created_at.
+		// The col whitelist above makes this table/index interpolation safe.
+		q = q.Table("llm_call_index FORCE INDEX (" + windowIndex + ")")
+	}
 	var names []string
-	err := applyAdminFilter(db.Model(&LLMCallIndex{}), f, col).
+	err := applyAdminFilter(q, f, col).
 		Distinct().
 		Order(col+" ASC").
 		Limit(adminDistinctLimit).

@@ -98,7 +98,8 @@ func TestMinIORealEndToEnd(t *testing.T) {
 		}))
 		defer upstream.Close()
 		db := openCallLoggerTestDB(t)
-		logger := newGormCallLogger(db, store)
+		logger := newAsyncGormCallLogger(db, store)
+		t.Cleanup(logger.Close)
 		cfg := cfgFast(Provider{Name: "primary", Model: "upstream-model", OpenAICompletions: ep(upstream.URL)})
 		cfg.Admin = AdminConfig{Username: "admin", Password: "secret"}
 		handler := NewServer(cfg, logger, db, store).Handler()
@@ -116,6 +117,7 @@ func TestMinIORealEndToEnd(t *testing.T) {
 		require.NoError(t, resp.Body.Close())
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		require.Contains(t, string(clientBody), b64, "proxy pass-through must remain byte-compatible")
+		logger.Close() // production shutdown drains accepted archive jobs
 
 		var call LLMCallIndex
 		require.NoError(t, db.First(&call).Error)
@@ -193,7 +195,8 @@ func TestProxyRealS3OutageStillSucceeds(t *testing.T) {
 	}))
 	defer upstream.Close()
 	db := openCallLoggerTestDB(t)
-	logger := newGormCallLogger(db, store)
+	logger := newAsyncGormCallLogger(db, store)
+	t.Cleanup(logger.Close)
 	cfg := cfgFast(Provider{Name: "primary", OpenAICompletions: ep(upstream.URL)})
 	req := httptest.NewRequest(http.MethodPost, "/api.openai.com/v1/chat/completions", strings.NewReader(`{"model":"fast"}`))
 	req.Header.Set("Authorization", "Bearer "+testAPIKey)
@@ -201,6 +204,7 @@ func TestProxyRealS3OutageStillSucceeds(t *testing.T) {
 	NewServer(cfg, logger, db, store).Handler().ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.JSONEq(t, `{"ok":true,"usage":{"prompt_tokens":1,"completion_tokens":1}}`, rec.Body.String())
+	logger.Close()
 	var call LLMCallIndex
 	require.NoError(t, db.First(&call).Error)
 	require.True(t, call.S3Missing)

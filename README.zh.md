@@ -138,7 +138,7 @@ models:
 - `models[].providers` 的顺序就是故障转移顺序；每项的 `protocols` 必须是非空子集，且只能引用该供应商已经定义的协议块。
 - `providers[].model` 是供应商默认上游模型；关联的 `model` 可覆盖它；协议块内的 `model` 优先级更高。二者均为空时保留客户端模型名。
 - `public_base_url`、`public_endpoint`、`endpoint` 必须是完整的 HTTP/HTTPS URL，不能内嵌用户名密码，也不能带 query 或 fragment。
-- `presign_ttl` 必须为正，可写 Go duration（如 `2h`、`168h`）或天数（如 `7d`）；默认 `168h`。
+- `presign_ttl` 必须符合 SigV4 的 **1 秒至 168 小时（7 天），含边界**，可写 Go duration（如 `2h`、`168h`）或天数（如 `7d`）；默认 `168h`。
 - `gzip_threshold` 必须是非负整数，默认 `1048576`；`prefix` 必须是干净的相对 key 前缀，不能含父目录跳转。
 
 ### 4.2 S3 字段表
@@ -155,7 +155,7 @@ models:
 | `s3.use_path_style` | 否 | 是否 path-style；MinIO 通常设 `true`，默认 `false` |
 | `s3.public_read` | 否 | `true` 不签名公开直链（公开 CDN 或公开读对象策略）；`false` presign，默认 `false`；同时用于附件和默认正文直链 |
 | `s3.detail_proxy` | 否 | 默认 `false`，浏览器直连 request/response URL；`true` 改用根路径 `GET /calls/{id}/request`、`/calls/{id}/response` 流式代理，仅用于无法配置 CORS 的环境 |
-| `s3.presign_ttl` | 否 | presign GET 有效期；默认 7 天 |
+| `s3.presign_ttl` | 否 | presign GET 有效期；1 秒至 7 天（含边界），默认 7 天 |
 | `s3.gzip_threshold` | 否 | JSON gzip 阈值；默认 1 MiB，0 禁用 |
 | `s3.prefix` | 否 | 所有对象统一前缀；空值时直接从 `calls/`、`files/` 开始 |
 
@@ -274,7 +274,7 @@ nanollm/files/<sha256>
 
 对象语义：
 
-- `request.json` / `response.json` 是用于管理端查看的归档 transcript；空 body 不写对应对象。SSE/NDJSON transcript 是 JSON 字符串。
+- `request.json` / `response.json` 是用于管理端查看的归档 transcript；空 body 不写对应对象。SSE transcript 是带日志侧增量合并的 JSON 字符串；NDJSON transcript 是原样复制的 JSON 字符串，不做增量合并。
 - 调用级 `files/{seq}-{sha}-{name}` 是 **JSON 描述符，不是附件字节**。描述符包含 `sha256`、`mime_type`、`size`、`name`、`key`、`file_key`。
 - **真实附件字节只在内容寻址的 `files/{sha256}` 保存一份**，跨调用按 SHA256 去重；调用级描述符引用它。系统不维护引用计数，也没有应用侧附件 GC。
 - `meta.json` 包含 slim `call` 和 `files` 描述符数组，最后写入，作为调用级 manifest/commit mark。之前任一步失败都可能留下部分对象。
@@ -283,7 +283,7 @@ nanollm/files/<sha256>
 
 ### 6.4 流式上传、gzip 与透穿保证
 
-request/response 等 JSON 通过 S3 `PutObject` 流式上传。未压缩 JSON 大小达到 `gzip_threshold` 时，通过流式 pipe 压缩并上传。超过 16 MiB 的响应会从内存日志落入权限为 0600 的临时文件，再**完整流式上传，不截断正文**；SSE/NDJSON 文件通过流式编码保持 JSON 字符串格式，同步归档结束后删除临时文件。大 JSON 的 usage 字段直接从文件解码，不把整个响应读回内存。
+request/response 等 JSON 通过 S3 `PutObject` 流式上传。未压缩 JSON 大小达到 `gzip_threshold` 时，通过流式 pipe 压缩并上传。超过 16 MiB 的响应会从内存日志落入权限为 0600 的临时文件，再**完整流式上传，不截断正文**；SSE/NDJSON 文件通过流式编码保持 JSON 字符串格式。slim 索引同步提交后，对象归档由单 worker、64 个调用容量的有界队列执行；队列满时施加背压，优雅关闭会在在途请求结束后 drain 已接收任务。worker 在归档尝试结束后删除临时文件。大 JSON 的 usage 字段通过增量扫描从文件提取，不把整个响应读回内存。
 
 未知长度、不可 seek 的上传流会先通过临时文件测量，再携带 `Content-Length` 上传，以兼容 MinIO 等拒绝未知长度请求的 provider；该过程不把 body 整体读入内存，请求结束后删除文件。未知长度 JSON 也先测量再判断 gzip 阈值，小流不会被无条件压缩。
 
@@ -300,8 +300,8 @@ request/response 等 JSON 通过 S3 `PutObject` 流式上传。未压缩 JSON �
 ### 6.5 写入顺序与 S3 故障语义
 
 1. 先提交 slim `llm_call_index`，保证对象存储故障不会抹掉这次上游尝试的可查询记录。
-2. 再写附件、request/response、描述符，最后写 `meta.json`。
-3. 任一 S3 写入失败会记录已脱敏日志，并把该行 `s3_missing` 置为 `true`。
+2. 有界异步归档 worker 再写附件、request/response、描述符，最后写 `meta.json`。
+3. 任一 S3 写入失败会记录操作、对象 key 和脱敏错误类别（不记录 SDK 原始消息或 presign URL），并把该行 `s3_missing` 置为 `true`。
 4. S3 失败**不修改上游 `error`，不修改 `http_status`，不改变 outcome，不改变 LLM 客户端响应**。应用不会在事后自动补档失败对象。
 
 #### 完全未配置 S3：可用降级
@@ -363,7 +363,7 @@ COS > OSS > MINIO
 | `S3_USE_PATH_STYLE` | `s3.use_path_style`，布尔值 |
 | `S3_PUBLIC_READ` | `s3.public_read`，布尔值 |
 | `S3_DETAIL_PROXY` | `s3.detail_proxy`，布尔值，默认 `false`；可选 request/response 流式代理，单独设置此变量不会启用 S3 |
-| `S3_PRESIGN_TTL` | `s3.presign_ttl`，正 Go duration 或 `Nd` |
+| `S3_PRESIGN_TTL` | `s3.presign_ttl`，Go duration 或 `Nd`，1 秒至 168 小时（含边界） |
 | `S3_PREFIX` | `s3.prefix`；S3 通用层额外支持 |
 | `S3_GZIP_THRESHOLD` | `s3.gzip_threshold`，非负字节数；S3 通用层额外支持 |
 
@@ -513,7 +513,7 @@ AWS 两个 endpoint 均为空时，public fallback 是 `https://s3.<region>.amaz
 
 签名与公开访问规则：
 
-- `public_read=false`（默认）生成 presign GET URL，默认有效期 **7 天**，可用 `S3_PRESIGN_TTL` / `s3.presign_ttl` 调整。presign URL 相当于临时访问凭据。
+- `public_read=false`（默认）生成 presign GET URL，默认有效期 **7 天**，可用 `S3_PRESIGN_TTL` / `s3.presign_ttl` 调整，但必须符合 SigV4 的 **1 秒至 7 天（含边界）**。presign URL 相当于临时访问凭据。
 - 未设置 base 时，独立 public S3 client 针对 public endpoint 上的 bucket/key 生成 `GetObject` 签名。**不能先通过内部 endpoint 签名再替换 host**，SigV4 覆盖 host。
 - 设置 `public_base_url` 且 `public_read=false` 时，直接对精确 **`<base>/<objectKey>`** 请求执行 AWS SigV4；scheme、host、port、path 在签名前后均不改变，**不添加 bucket**。只有 base 本身是接受该精确 host/path 签名的 S3 兼容端点时才可使用，普通 CDN 不会验证此签名。
 - 设置 `public_base_url` 且 `public_read=true` 时，返回不签名直链，适用于公开 CDN/自定义域名。CDN 必须把 `<base>/<objectKey>` 映射到相同 bucket key；CDN 使用 authenticated origin access 时，bucket 本身无需公开。
