@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"html/template"
 	"net/http"
 	"net/http/httptest"
@@ -123,20 +122,15 @@ func TestCookieSecureFromForwardedProto(t *testing.T) {
 	require.True(t, cookieSecure(req))
 }
 
-func TestPrettyJSON(t *testing.T) {
-	require.Empty(t, prettyJSON(nil))
-	require.Contains(t, prettyJSON([]byte(`{"a":1}`)), `"a"`)
-	require.Equal(t, "hello", prettyJSON([]byte(`"hello"`)))
-	require.Equal(t, "not-json", prettyJSON([]byte("not-json")))
-}
-
 func TestAdminLoginPage(t *testing.T) {
 	h := NewServer(adminTestCfg(), nil, nil).Handler()
 	req := httptest.NewRequest(http.MethodGet, "/login", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
-	require.Contains(t, rec.Body.String(), `name="username"`)
+	require.Contains(t, rec.Body.String(), `data-page="login"`)
+	require.Contains(t, rec.Body.String(), `id="nanollm-data"`)
+	require.Contains(t, rec.Body.String(), `"page":"login"`)
 }
 
 func TestAdminLogoutClearsCookieWithoutSession(t *testing.T) {
@@ -468,106 +462,6 @@ func bucketNames(rows []usageBucket) []string {
 	return out
 }
 
-func TestAdminTemplatesRender(t *testing.T) {
-	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
-	f := parseAdminFilter(url.Values{"model": []string{"fast"}}, now, "usage")
-	data := adminNavData("usage", f)
-	data["Kind"] = "usage"
-	data["FilterAction"] = "/usage"
-	data["Totals"] = usageTotals{Calls: 1, Input: 2, Output: 3}
-	data["ChartJSON"] = template.JS(`{"labels":["2026-08-20"],"calls":[1],"input":[2],"output":[3],"cache":[0],"uncached":[2],"first_token":[120.5],"output_speed":[42.3]}`)
-	mergeFilterView(data, f, "usage", filterOptions{Models: []string{"fast"}})
-	var buf bytes.Buffer
-	require.NoError(t, adminTmpl.ExecuteTemplate(&buf, "usage.html", data))
-	body := buf.String()
-	require.Contains(t, body, `href="/usage?model=fast"`)
-	require.Contains(t, body, `/calls?`)
-	require.Contains(t, body, "model=fast")
-	require.Contains(t, body, "input-active")
-	require.Contains(t, body, "Tokens by period")
-	require.Contains(t, body, "SSE/NDJSON rows with output tokens only")
-	require.Contains(t, body, "copy finished without error, with a protocol terminator, no in-band error event, and ≥10ms observation window")
-	require.Contains(t, body, "JSON and unclassified rows are excluded")
-
-	cf := parseAdminFilter(url.Values{"model": []string{"fast"}}, now, "calls")
-	cdata := adminNavData("calls", cf)
-	cdata["Kind"] = "calls"
-	cdata["FilterAction"] = "/calls"
-	cdata["Rows"] = []callListRow{
-		{ID: "01J4ZQ7K6N4W8F3R2T5Y8M9P0A", Model: "fast", ResponseMode: responseModeSSE, TTFBMs: 200, FirstTokenMs: 350, OutputSpeed: 42.3, HasDetail: true},
-		{ID: "01J4ZQ7K6N4W8F3R2T5Y8M9P0B", Model: "old"},
-	}
-	cdata["Total"] = int64(250)
-	cdata["Page"] = 2
-	cdata["TotalPages"] = 5
-	cdata["Pages"] = pagerItems(cf, 2, 5)
-	cdata["Prev"] = pagerURL(cf, 1)
-	cdata["Next"] = pagerURL(cf, 3)
-	lv := cf.values("calls")
-	lv.Set("page", "2")
-	cdata["ListQuery"] = template.URL(lv.Encode())
-	mergeFilterView(cdata, cf, "calls", filterOptions{Models: []string{"fast"}})
-	buf.Reset()
-	require.NoError(t, adminTmpl.ExecuteTemplate(&buf, "calls.html", cdata))
-	cbody := buf.String()
-	require.Contains(t, cbody, `name="model"`)
-	require.Contains(t, cbody, "all")
-	require.Contains(t, cbody, `/calls/01J4ZQ7K6N4W8F3R2T5Y8M9P0A?model=fast&amp;page=2`)
-	require.Contains(t, cbody, "<td>sse</td>")
-	require.Contains(t, cbody, "<td></td>")
-	require.Contains(t, cbody, "200ms")
-	require.Contains(t, cbody, "350ms")
-	require.Contains(t, cbody, "42.3 tok/s")
-	require.Equal(t, 2, strings.Count(cbody, `aria-label="Newer"`))
-	require.Equal(t, 2, strings.Count(cbody, `aria-label="Older"`))
-	require.Equal(t, 2, strings.Count(cbody, `aria-current="page"`))
-	require.Equal(t, 2, strings.Count(cbody, "Page 2 of 5"))
-	require.Equal(t, 2, strings.Count(cbody, "justify-center"))
-	require.Contains(t, cbody, `/calls?model=fast&amp;page=3`)
-
-	sha := strings.Repeat("a", 64)
-	ddata := adminNavData("calls", cf)
-	ddata["Call"] = LLMCallIndex{ID: "01J4ZQ7K6N4W8F3R2T5Y8M9P0A", Model: "fast", HTTPStatus: 200, ResponseMode: responseModeSSE, TTFBMs: 900, FirstTokenMs: 1200, OutputSpeed: 12.5}
-	ddata["RequestPretty"] = `{"url":"<file:` + sha + `>"}`
-	ddata["ResponsePretty"] = ""
-	ddata["CallsURL"] = "/calls"
-	ddata["Files"] = []callFileView{{
-		SHA256:   sha,
-		MimeType: "image/png",
-		Size:     70,
-		Kind:     "image",
-		URL:      "https://s3.example.com/files/" + sha,
-	}}
-	buf.Reset()
-	require.NoError(t, adminTmpl.ExecuteTemplate(&buf, "detail.html", ddata))
-	dbody := buf.String()
-	require.Contains(t, dbody, `<img src="https://s3.example.com/files/`+sha+`"`)
-	require.Contains(t, dbody, "&lt;file:"+sha+"&gt;")
-	require.Contains(t, dbody, "Response mode")
-	require.Contains(t, dbody, ">sse</dd>")
-	require.Contains(t, dbody, "900ms")
-	require.Contains(t, dbody, "1.20s")
-	require.Contains(t, dbody, "12.5 tok/s")
-	require.NotContains(t, dbody, "Legacy value retained")
-
-	ddata["Call"] = LLMCallIndex{ID: "01J4ZQ7K6N4W8F3R2T5Y8M9P0B", Model: "old", OutputSpeed: 1234, S3Missing: true}
-	buf.Reset()
-	require.NoError(t, adminTmpl.ExecuteTemplate(&buf, "detail.html", ddata))
-	require.Contains(t, buf.String(), "s3_missing")
-}
-
-func TestCallFileViews(t *testing.T) {
-	sha := strings.Repeat("a", 64)
-	got := callFileViews([]storedCallFile{{SHA256: sha, MimeType: "image/png", Size: 70}}, []string{"https://s3.example.com/files/" + sha})
-	require.Equal(t, []callFileView{{
-		SHA256:   sha,
-		MimeType: "image/png",
-		Size:     70,
-		Kind:     "image",
-		URL:      "https://s3.example.com/files/" + sha,
-	}}, got)
-}
-
 func TestPagerItems(t *testing.T) {
 	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
 	f := parseAdminFilter(url.Values{"model": []string{"fast"}}, now, "calls")
@@ -593,6 +487,6 @@ func TestPagerItems(t *testing.T) {
 	items := pagerItems(f, 2, 3)
 	require.Len(t, items, 3)
 	require.True(t, items[1].Active)
-	require.Equal(t, template.URL("/calls?model=fast"), items[0].URL)
-	require.Equal(t, template.URL("/calls?model=fast&page=3"), items[2].URL)
+	require.Equal(t, "/calls?model=fast", items[0].URL)
+	require.Equal(t, "/calls?model=fast&page=3", items[2].URL)
 }

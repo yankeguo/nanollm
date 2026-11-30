@@ -20,7 +20,7 @@ Providers for a model are tried **in order**, but only those whose `protocols` l
 - Failover only on dial/DNS/TLS failure or HTTP 502/503/504
 - Every upstream attempt (including failures) is indexed in slim MySQL `llm_call_index` rows
 - Optional S3-compatible storage for request/response details and content-addressed attachments; without S3, the proxy remains available in index-only mode
-- Admin UI at the root (cookie login): `/usage` for charts, `/calls` for indexes and on-demand S3 detail viewing
+- Preact admin UI at the root (cookie login): `/usage` for charts, `/calls` for indexes and on-demand S3 detail viewing, with direct browser reads of archived bodies by default
 
 ## Quick start
 
@@ -51,7 +51,7 @@ Point Ollama clients at `http://127.0.0.1:8080/ollama.com` with `Authorization: 
 
 For TypeSafe System One decision models, POST a `{model, state, questions}` JSON body to `http://127.0.0.1:8080/api.typesafe.ai/v1/systemone` with `Authorization: Bearer <api_keys.value>`; the model must list `typesafe_systemone` on at least one associated provider. The endpoint returns `{model, answers, usage}` in one plain-JSON pass (no streaming, no `stream_options`), and nanollm only rewrites the top-level `model`. The same wire protocol is served by other vendors, so only the upstream `url`/`model` under `typesafe_systemone` changes: Fireworks (`https://api.fireworks.ai/inference/v1/systemone`, model such as `accounts/<account>/models/rune`) and Aliyun Bailian's decision model (`https://{WorkspaceId}.{region}.maas.aliyuncs.com/compatible-mode/v1/systemone`, model `decision-model-preview`). The JSON body may be sent with `Content-Encoding: gzip` (or `x-gzip`) or `zstd`; nanollm decodes one compression layer so it can rewrite `model`, then forwards the request uncompressed. Send images inline as base64 JSON assets; `multipart/form-data` request bodies are not supported.
 
-Open `http://127.0.0.1:8080/` (redirects to `/usage`) to review token usage and call indexes. Detail pages require configured, readable S3 objects.
+Open `http://127.0.0.1:8080/` (redirects to `/usage`) to review token usage and call indexes. Detail pages require configured, readable S3 objects. By default the admin browser must also reach the selected public/presigned endpoint and that endpoint must allow the admin origin through CORS; see [Browser CORS for direct detail bodies](#browser-cors-for-direct-detail-bodies).
 
 ## Flags and environment
 
@@ -81,6 +81,9 @@ s3:
   secret_access_key: REPLACE_ME
   use_path_style: true
   public_read: false
+  # Optional streaming fallback for request/response bodies when the object
+  # store's browser CORS cannot be configured. Default false uses direct URLs.
+  detail_proxy: false
   presign_ttl: 168h
   gzip_threshold: 1048576
   prefix: nanollm
@@ -153,7 +156,8 @@ models:
 | `s3.region` | when S3 is enabled | Signing region, including for MinIO |
 | `s3.access_key_id` / `s3.secret_access_key` | when S3 is enabled | Static object-storage credentials |
 | `s3.use_path_style` | no | Path-style bucket addressing; normally `true` for MinIO, default `false` |
-| `s3.public_read` | no | `true` emits unsigned public attachment URLs (public CDN or public-read object policy required); `false` presigns GET URLs (default) |
+| `s3.public_read` | no | `true` emits unsigned public attachment/body URLs (public CDN or public-read object policy required); `false` presigns GET URLs (default) |
+| `s3.detail_proxy` | no | `false` (default) gives browsers direct request/response URLs; `true` streams bodies through cookie-authenticated root `/calls/{id}/request` and `/calls/{id}/response`. Use only when CORS cannot be configured |
 | `s3.presign_ttl` | no | Positive Go duration or `Nd`; default `168h` (7 days) |
 | `s3.gzip_threshold` | no | Uncompressed JSON byte count at which gzip is used; default `1048576` (1 MiB), `0` disables gzip |
 | `s3.prefix` | no | Clean relative key prefix prepended to every object; empty stores at `calls/...` and `files/...` |
@@ -202,7 +206,7 @@ LLM API routes except `GET /healthz` require a configured key:
 
 Unknown or missing keys return `401`. OpenAI routes use `{"error":{"type":"invalid_request_error","message":"invalid api key"}}`. Anthropic `POST /api.anthropic.com/v1/messages` uses `{"type":"error","error":{"type":"authentication_error","message":"invalid api key"}}`. The Bailian multimodal embedding route uses the DashScope shape `{"code":"...","message":"..."}`. The System One route uses `{"detail":{"error_type":"authentication_error","message":"invalid api key"}}`; other System One errors are `{"detail":"..."}`.
 
-The admin UI (`/usage`, `/calls`, `/calls/{id}`, `/files/{sha}`) uses `admin.username` / `admin.password` and an HttpOnly cookie (`nanollm_admin`, 12h, SameSite=Lax). `Secure` is set when the request is TLS or `X-Forwarded-Proto: https`. `/login` is unauthenticated; failed logins are delayed by 1s to damp brute force. Attachment URLs are object-storage URLs, not API-key-authenticated LLM endpoints.
+The admin UI (`/usage`, `/calls`, `/calls/{id}`, `/calls/{id}/request`, `/calls/{id}/response`, `/files/{sha}`) uses `admin.username` / `admin.password` and an HttpOnly cookie (`nanollm_admin`, 12h, SameSite=Lax). `Secure` is set when the request is TLS or `X-Forwarded-Proto: https`. `/login` is unauthenticated; failed logins are delayed by 1s to damp brute force. The two body routes exist only for the opt-in detail proxy. Direct attachment/body URLs are object-storage URLs, not API-key-authenticated LLM endpoints, and cross-origin body fetches omit admin cookies.
 
 ## Failover
 
@@ -240,12 +244,21 @@ This keeps prefix / prompt cache on the first healthy provider.
 | `POST` | `/ollama.com/api/chat` | yes | Ollama chat; only associations that list `ollama_chat` |
 | `POST` | `/api.typesafe.ai/v1/systemone` | yes | TypeSafe System One; only associations that list `typesafe_systemone` |
 | `GET` | `/` | no | 302 redirect to `/usage` |
-| `GET` | `/usage` | cookie | Usage tables and Chart.js graphs from `llm_call_index` |
-| `GET` | `/calls` | cookie | Paginated slim call index |
-| `GET` | `/calls/{id}` | cookie | Reads `meta.json`, request/response objects, and attachment URLs from S3 on demand |
+| `GET` | `/usage` | cookie | Usage tables and Chart.js graphs from `llm_call_index`; `Accept: application/json` returns the same `PageData` used by the HTML shell |
+| `GET` | `/calls` | cookie | Paginated slim call index; also supports `Accept: application/json` for partial navigation |
+| `GET` | `/calls/{id}` | cookie | Reads only `meta.json`; returns metadata plus request/response/attachment URLs, never the request/response body bytes |
+| `GET` | `/calls/{id}/request` | cookie | Opt-in `s3.detail_proxy` streaming request-body route at the root path; 404 when the proxy is disabled |
+| `GET` | `/calls/{id}/response` | cookie | Opt-in `s3.detail_proxy` streaming response-body route at the root path; 404 when the proxy is disabled |
 | `GET` | `/files/{sha}` | cookie | 302 redirect to the attachment's public or presigned object-storage URL; nanollm does not proxy the bytes |
 | `GET`/`POST` | `/login` | no | Admin sign-in |
 | `POST` | `/logout` | cookie | Clear admin cookie |
+| `GET` | `/static/` | no | Self-hosted content-hashed JS/CSS bundles embedded with `go:embed`; immutable cache |
+
+### Admin rendering and partial navigation
+
+The Go template renders only `web/view/app.html`: the HTML skeleton, an `#app` mount point, and inert `<script type="application/json" id="nanollm-data">` initial `PageData`. Per-page Preact entries `login`, `calls`, `usage`, and `detail` hydrate that data; pages and reusable views live in `web/src/pages/` and `web/src/components/`. Normal browser navigations receive this shell, while requests with `Accept: application/json` receive the same page data without HTML.
+
+Usage/Calls filter and pagination navigation fetches the current path with that Accept header, updates state in place, and uses `history.pushState` plus `popstate` for history navigation—no full-page refresh. esbuild bundles the TypeScript/TSX entries as browser IIFEs, PostCSS compiles Tailwind 4 for `main.css`, and both use content-hashed `[name]-[hash]` output under `web/dist`, which remains embedded into the Go binary and served from `/static/`.
 
 The JSON body `model` field selects `models[].name`. nanollm rewrites only the top-level `model` (and, for OpenAI Chat Completions and Completions streaming, injects `stream_options.include_usage` when missing). Responses `stream_options` only documents `include_obfuscation`; Anthropic has no `stream_options`; embeddings and Ollama are not given that field, and System One is passed through as plain JSON (no streaming, no `stream_options`). Other JSON fields are copied as raw values and are not decoded into a typed tree. Each inbound path only uses associations that list the matching protocol.
 
@@ -319,7 +332,7 @@ JSON uploads use S3 `PutObject` streaming. Request/response JSON at or above `gz
 
 Unknown-length, non-seekable upload streams are measured through a temporary file so providers that require `Content-Length` (including MinIO) accept them; this does not buffer the body in memory and the file is removed after the request. Unknown-length JSON is measured before applying the gzip threshold, so small streams are not compressed unconditionally.
 
-Compressed JSON has `Content-Type: application/json` and `Content-Encoding: gzip`; uncompressed JSON does not claim gzip encoding. Admin reads transparently decompress `gzip`/`x-gzip`. Content-addressed attachment bytes are uploaded with their detected/client-supplied MIME type, not JSON gzip processing. The inline admin preview has a 64 MiB read limit; a larger archived body remains intact in S3 but its HTML preview returns **413 `stored object exceeds admin read limit`**.
+Compressed JSON has `Content-Type: application/json` and `Content-Encoding: gzip`; uncompressed JSON does not claim gzip encoding. In the default direct mode, the browser transparently decompresses gzip responses from object storage. The optional proxy transparently decompresses `gzip`/`x-gzip` in the object-store reader and streams the result. Content-addressed attachment bytes are uploaded with their detected/client-supplied MIME type, not JSON gzip processing.
 
 **Pass-through is unchanged:** archiving never rewrites upstream response bytes sent to an LLM client. Public/presigned attachment URLs are for admin archive display/download only; nanollm does not rewrite an LLM client response to contain those URLs.
 
@@ -331,7 +344,15 @@ Compressed JSON has `Content-Type: application/json` and `Content-Encoding: gzip
 
 If S3 is completely unconfigured, startup logs a WARN and nanollm remains available: proxying, Usage, and Calls indexes work, but only slim rows are written and details/attachments are unavailable. MySQL is still required. In contrast, a partially configured or invalid enabled S3 block fails fast at startup.
 
-Admin detail pages read S3 on demand rather than loading blobs in list queries. A missing object (or detail storage not configured for that row) returns **404 `s3_missing`**; other object-store read or presign failures return **502 `object storage unavailable`**. The `/files/{sha}` endpoint requires an admin login and returns a redirect; the browser then fetches the object-store URL directly.
+### Admin on-demand reads and body delivery
+
+Usage and Calls list queries never load S3 blobs. Opening `/calls/{id}` reads only the small `meta.json` manifest; the admin HTML/JSON response contains slim call metadata, attachment descriptors, and request/response/attachment URLs—not request/response bodies. A missing manifest (or detail storage not configured for that row) returns **404 `s3_missing`**; other metadata reads or URL-signing failures return **502 `object storage unavailable`**.
+
+By default (`s3.detail_proxy=false`), `request_url` and `response_url` are public/presigned object-storage URLs. The browser fetches request and response independently, each with its own loading/error state and `credentials: "omit"`, so no admin cookie is sent cross-origin. Standard browser HTTP handling transparently decompresses archived gzip. If a direct body GET returns **403**, that body independently refetches `/calls/{id}` with `Accept: application/json` to obtain fresh metadata/URLs and retries **exactly once**. A persistent provider error or CORS failure is shown only in that body's panel.
+
+Attachments are not fetched into JavaScript memory: images, video, and audio use direct `<img>`/`<video>`/`<audio>` URLs, while other files use `<a download>` links. `/files/{sha}` remains a cookie-authenticated 302 redirect to the same kind of object-storage URL; nanollm does not proxy attachment bytes.
+
+`S3_DETAIL_PROXY=true` or YAML `s3.detail_proxy: true` is an optional fallback for environments where browser CORS cannot be configured. It changes the body URLs to the cookie-authenticated **root** routes `GET /calls/{id}/request` and `GET /calls/{id}/response` (not `/admin/api/...`). nanollm reads and transparently decompresses the selected object, then streams it to the browser without buffering the whole body and without an HTML preview size cap. Missing objects are 404 and other object-store failures are 502 on these routes. The proxy is **disabled by default**: when enabled, request/response bytes pass through nanollm again, consuming server bandwidth and connection resources, so direct object-storage delivery remains the preferred mode.
 
 ## S3 configuration
 
@@ -358,6 +379,7 @@ Generic variables (including the two S3-only additions `S3_PREFIX` and `S3_GZIP_
 | `S3_SECRET_ACCESS_KEY` | `s3.secret_access_key` |
 | `S3_USE_PATH_STYLE` | `s3.use_path_style`; boolean |
 | `S3_PUBLIC_READ` | `s3.public_read`; boolean |
+| `S3_DETAIL_PROXY` | `s3.detail_proxy`; boolean, default `false`; opt-in streaming request/response proxy. This variable alone does not enable S3 |
 | `S3_PRESIGN_TTL` | `s3.presign_ttl`; positive Go duration or `Nd` |
 | `S3_PREFIX` | `s3.prefix` |
 | `S3_GZIP_THRESHOLD` | `s3.gzip_threshold`; non-negative byte count |
@@ -373,15 +395,15 @@ Vendor aliases are:
 
 AWS standard variables have no bucket alias. Use YAML `s3.bucket` or `S3_BUCKET` to enable the AWS family. **Ambient AWS credentials/region alone do not enable S3** and are ignored when no YAML `s3` block or other recognized enabling variable exists. Once enabled, `bucket`, `region`, `access_key_id`, and `secret_access_key` are all mandatory; `endpoint` may be empty to use the AWS default. A missing bucket, incomplete credentials, invalid boolean/duration/threshold/prefix, or malformed endpoint fails startup rather than silently degrading.
 
-### Public URL selection and attachment access
+### Public URL selection and browser access
 
-`endpoint` is used by the server for Put/Get/Head operations and may be internal. For attachment URLs, `objectKey` already includes `s3.prefix` (for example `nanollm/files/<sha256>`). URL selection is:
+`endpoint` is used by the server for Put/Get/Head operations and may be internal. For attachment URLs and default direct request/response body URLs, `objectKey` already includes `s3.prefix` (for example `nanollm/files/<sha256>`). URL selection is:
 
 ```text
 PUBLIC_BASE_URL > PUBLIC_ENDPOINT + bucket addressing > ENDPOINT + bucket addressing
 ```
 
-| Priority | Configuration | Attachment URL construction |
+| Priority | Configuration | Browser-facing attachment/body URL construction |
 |---|---|---|
 | 1 | `S3_PUBLIC_BASE_URL` / `s3.public_base_url` | Exact **`<base>/<objectKey>`**. No bucket segment or virtual-host bucket is added; this mode wins even when `public_endpoint` is also set |
 | 2 | `S3_PUBLIC_ENDPOINT` / `s3.public_endpoint`, without a base URL | Public endpoint plus normal S3 bucket addressing (path-style or virtual-host) |
@@ -399,12 +421,91 @@ Signing and public access depend on the selected mode:
 
 `public_base_url` may contain a path, but must be a full HTTP(S) URL without embedded credentials, query, or fragment. If an S3 path-style deployment requires a bucket path, any such path must be represented by the base/gateway route itself—the application never appends the bucket.
 
-Troubleshooting attachment URLs:
+Troubleshooting browser-facing URLs:
 
 - **Signature mismatch:** confirm the host/path sent to the browser is exactly the host/path signed; do not rewrite either after signing.
+- **Direct body 403:** the browser refreshes detail metadata and retries once to handle an expired presigned URL. A repeated 403 still requires checking object policy, signature, CDN behavior, or TTL; it is not automatically retried forever.
 - **403 from an ordinary CDN with `public_read=false`:** use `public_read=true` with correct CDN public/origin access, or point the base to an S3-compatible SigV4 endpoint instead.
+- **CORS/preflight failure:** configure CORS on the actual browser-facing bucket, CDN, or custom domain, not only on the internal endpoint. Browser reachability and object authorization remain separately necessary.
 - **Missing or duplicated bucket path:** remember that base-URL mode adds no bucket, while public-endpoint mode applies normal bucket addressing. Check the configured base path and CDN origin/path mapping.
 - **Browser cannot reach an inherited URL:** set a complete independent `S3_PUBLIC_ENDPOINT` or `S3_PUBLIC_BASE_URL`; do not rely on an internal-only `S3_ENDPOINT`.
+
+### Browser CORS for direct detail bodies
+
+Default direct body delivery requires **both** a browser-reachable selected public endpoint/base and a CORS rule that allows the admin origin. A reachable presigned/public URL without CORS still cannot be read by the Preact detail page; CORS does not replace object ACLs, signing, TLS, or network access. Configure CORS on the endpoint that the browser actually calls—for a CDN/custom base that may be the CDN rather than the origin bucket.
+
+Replace `https://admin.example.com` in every example with the admin UI's actual origin, including scheme and any non-default port, with no path. The required methods are `GET, HEAD`; expose `Content-Length`, `Content-Range`, and `ETag`. `AllowedHeaders` may be `*` as shown or narrowed to the headers the deployment requires.
+
+#### Tencent COS XML
+
+Apply this bucket CORS rule in the COS console or through the COS `PutBucketCors` API. When a separate public endpoint or CDN terminates browser requests, apply the equivalent rule there as well.
+
+```xml
+<CORSConfiguration>
+  <CORSRule>
+    <AllowedOrigin>https://admin.example.com</AllowedOrigin>
+    <AllowedMethod>GET</AllowedMethod>
+    <AllowedMethod>HEAD</AllowedMethod>
+    <AllowedHeader>*</AllowedHeader>
+    <ExposeHeader>Content-Length</ExposeHeader>
+    <ExposeHeader>Content-Range</ExposeHeader>
+    <ExposeHeader>ETag</ExposeHeader>
+  </CORSRule>
+</CORSConfiguration>
+```
+
+#### Aliyun OSS XML
+
+Use the OSS bucket's CORS configuration (console or `PutBucketCors`); replace the origin placeholder before applying it.
+
+```xml
+<CORSConfiguration>
+  <CORSRule>
+    <AllowedOrigin>https://admin.example.com</AllowedOrigin>
+    <AllowedMethod>GET</AllowedMethod>
+    <AllowedMethod>HEAD</AllowedMethod>
+    <AllowedHeader>*</AllowedHeader>
+    <ExposeHeader>Content-Length</ExposeHeader>
+    <ExposeHeader>Content-Range</ExposeHeader>
+    <ExposeHeader>ETag</ExposeHeader>
+  </CORSRule>
+</CORSConfiguration>
+```
+
+#### MinIO / S3 XML
+
+Apply the standard S3 CORS document to the MinIO bucket with `PutBucketCors` or an equivalent MinIO administration workflow. The public endpoint inherited from `S3_ENDPOINT` must itself be reachable by the browser.
+
+```xml
+<CORSConfiguration>
+  <CORSRule>
+    <AllowedOrigin>https://admin.example.com</AllowedOrigin>
+    <AllowedMethod>GET</AllowedMethod>
+    <AllowedMethod>HEAD</AllowedMethod>
+    <AllowedHeader>*</AllowedHeader>
+    <ExposeHeader>Content-Length</ExposeHeader>
+    <ExposeHeader>Content-Range</ExposeHeader>
+    <ExposeHeader>ETag</ExposeHeader>
+  </CORSRule>
+</CORSConfiguration>
+```
+
+#### Cloudflare R2 JSON
+
+Use this R2 bucket CORS array in the Cloudflare dashboard or R2 CORS API. If browsers use a CDN/custom public base instead of the R2 endpoint, ensure that public response also emits equivalent CORS headers.
+
+```json
+[
+  {
+    "AllowedOrigins": ["https://admin.example.com"],
+    "AllowedMethods": ["GET", "HEAD"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": ["Content-Length", "Content-Range", "ETag"]
+  }
+]
+```
+
+If neither the provider nor the browser-facing CDN can supply the required CORS response, use the opt-in [streaming detail proxy](#admin-on-demand-reads-and-body-delivery); do not treat proxy enablement as a substitute for public endpoint configuration in the default mode.
 
 ### Production environment checklist
 
@@ -424,6 +525,8 @@ S3_ACCESS_KEY_ID=REPLACE_ME
 S3_SECRET_ACCESS_KEY=REPLACE_ME
 S3_USE_PATH_STYLE=false
 S3_PUBLIC_READ=false
+# Optional CORS fallback; default false keeps direct browser body reads.
+S3_DETAIL_PROXY=false
 S3_PRESIGN_TTL=168h
 S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm-prod
@@ -433,7 +536,7 @@ For AWS S3, `S3_BUCKET` plus `AWS_REGION` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_AC
 
 ### Typical deployment 1: local MinIO with one endpoint
 
-For a local single-endpoint deployment, set **only `S3_ENDPOINT`** as the URL setting: do not set `S3_PUBLIC_ENDPOINT` or `S3_PUBLIC_BASE_URL`. Public attachment addressing inherits the same endpoint and adds the bucket in path-style form.
+For a local single-endpoint deployment, set **only `S3_ENDPOINT`** as the URL setting: do not set `S3_PUBLIC_ENDPOINT` or `S3_PUBLIC_BASE_URL`. Public attachment and default direct request/response body addressing inherits the same endpoint and adds the bucket in path-style form.
 
 ```bash
 S3_ENDPOINT=http://127.0.0.1:9000
@@ -448,11 +551,11 @@ S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm
 ```
 
-This works when the admin browser can reach that same address (for example, browser and MinIO are on the same machine). For a remote browser, use a browser-reachable MinIO address or configure a separate full public endpoint. MinIO has no region alias; `S3_REGION` or YAML `s3.region` is mandatory.
+This works when the admin browser can reach that same address (for example, browser and MinIO are on the same machine). The MinIO CORS rule must also allow the actual admin origin before direct request/response bodies can load; presigning alone does not bypass CORS. For a remote browser, use a browser-reachable MinIO address or configure a separate full public endpoint with equivalent CORS. MinIO has no region alias; `S3_REGION` or YAML `s3.region` is mandatory.
 
 ### Typical deployment 2: Tencent COS internal access plus public signing
 
-Use the COS endpoint for server-side internal access and a complete independent public S3 endpoint for browser-facing presigning. Do not set a public base URL in this dual-endpoint mode.
+Use the COS endpoint for server-side internal access and a complete independent public S3 endpoint for browser-facing presigned attachments and default direct request/response bodies. Do not set a public base URL in this dual-endpoint mode.
 
 ```bash
 COS_ENDPOINT=https://cos-internal.example.com
@@ -468,11 +571,11 @@ S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm
 ```
 
-Replace both endpoints and the bucket with actual values. The public endpoint may differ in scheme, host, port, and path, but it must be browser-reachable and accept SigV4 for the exact public host/path and configured bucket-addressing mode. nanollm signs through this public client directly; it does not sign the internal URL and rewrite it.
+Replace both endpoints and the bucket with actual values. The public endpoint may differ in scheme, host, port, and path, but it must be browser-reachable, accept SigV4 for the exact public host/path and configured bucket-addressing mode, and return COS CORS headers for the admin origin on direct body GET/HEAD requests. nanollm signs through this public client directly; it does not sign the internal URL and rewrite it. The internal-only endpoint does not need browser CORS because browsers use the public one.
 
 ### Typical deployment 3: Cloudflare R2 or Tencent CDN with an exact public base
 
-Use the S3 API endpoint for uploads/reads and a CDN/custom-domain base for unsigned public attachment URLs:
+Use the S3 API endpoint for uploads/reads and a CDN/custom-domain base for unsigned public attachment and default direct request/response body URLs:
 
 ```bash
 S3_ENDPOINT=https://r2-api.example.com
@@ -487,7 +590,7 @@ S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm
 ```
 
-With this example, an attachment URL is `https://cdn.example.com/archive/nanollm/files/<sha256>`: `nanollm/files/<sha256>` is the objectKey (including `s3.prefix`) and no bucket segment is appended. Configure the CDN origin and `/archive` path mapping so that exact URL resolves to the same R2 object. `S3_PUBLIC_READ=true` disables signing; the CDN must permit public reads and may use authenticated origin access to a private bucket.
+With this example, an attachment URL is `https://cdn.example.com/archive/nanollm/files/<sha256>`: `nanollm/files/<sha256>` is the objectKey (including `s3.prefix`) and no bucket segment is appended. Direct body URLs use the same exact-base rule for `nanollm/calls/.../request.json` and `response.json`. Configure the CDN origin and `/archive` path mapping so those exact URLs resolve to the same R2 objects. `S3_PUBLIC_READ=true` disables signing; the CDN must permit public reads and may use authenticated origin access to a private bucket. The browser-facing `https://cdn.example.com` responses must also allow the admin origin through CORS (and preserve JSON/gzip response headers), even if R2's own bucket CORS is already configured.
 
 For a Tencent CDN in front of COS, use the COS S3 endpoint as `S3_ENDPOINT` and keep the same `S3_PUBLIC_BASE_URL` / `S3_PUBLIC_READ=true` pattern. Conversely, if the base itself is an S3-compatible endpoint that accepts SigV4 on the exact base-plus-key URL, set `S3_PUBLIC_READ=false` to presign it directly with the configured TTL; no bucket is added and the signed host/path must not be rewritten.
 
@@ -622,13 +725,13 @@ Reproducibility note: the workflow currently references Actions by floating majo
 ## Development and tests
 
 ```bash
-(cd web && bun install && bun run typecheck && bun run build)
+(cd web && bun install && bun run typecheck && bun test && bun run build)
 go test ./...
 ```
 
-Go 1.27+. The admin UI assets live in `web/` (bun + TypeScript; `web/dist` is git-ignored and embedded at build time), so run the frontend build before `go build` — the Dockerfile does it in an `oven/bun` stage. `config.yaml` holds secrets and is gitignored.
+Go 1.27+. The admin UI assets live in `web/` (bun + Preact/TypeScript; `web/dist` is git-ignored and embedded at build time), so run the frontend build before `go build` — the Dockerfile does it in an `oven/bun` stage. `bun test` runs the frontend component, partial-navigation, direct-body retry, and formatting tests with happy-dom. `config.yaml` holds secrets and is gitignored.
 
-Ordinary unit tests need no external MySQL or object store. `NANOLLM_TEST_MYSQL_DSN` opts into the MySQL usage-series test and must point to a **disposable MySQL 8.x** database because that test truncates `llm_call_index`.
+Ordinary Go unit tests need no external MySQL or object store. `NANOLLM_TEST_MYSQL_DSN` opts into the MySQL usage-series test and must point to a **disposable MySQL 8.x** database because that test truncates `llm_call_index`.
 
 The real MinIO end-to-end test is opt-in:
 

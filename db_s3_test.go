@@ -28,6 +28,9 @@ type fakeCallDetailStore struct {
 	putErr     error
 	getErr     error
 	onPutJSON  func(key string)
+	getHook    func(key string) (io.ReadCloser, bool)
+	getKeys    []string
+	detailKeys []string
 }
 
 func newFakeCallDetailStore() *fakeCallDetailStore {
@@ -74,8 +77,16 @@ func (s *fakeCallDetailStore) PutJSONReader(_ context.Context, key string, body 
 }
 
 func (s *fakeCallDetailStore) Get(_ context.Context, key string) (io.ReadCloser, error) {
+	s.mu.Lock()
+	s.getKeys = append(s.getKeys, key)
+	s.mu.Unlock()
 	if s.getErr != nil {
 		return nil, s.getErr
+	}
+	if s.getHook != nil {
+		if body, ok := s.getHook(key); ok {
+			return body, nil
+		}
 	}
 	s.mu.Lock()
 	raw, ok := s.objects[key]
@@ -109,6 +120,20 @@ func (s *fakeCallDetailStore) FileURL(_ context.Context, sha string) (string, er
 		return "", fmt.Errorf("invalid sha")
 	}
 	return "https://public.example.com/nanollm/files/" + sha + "?signature=test", nil
+}
+
+func (s *fakeCallDetailStore) DetailURL(_ context.Context, key string) (string, error) {
+	s.mu.Lock()
+	s.detailKeys = append(s.detailKeys, key)
+	s.mu.Unlock()
+	if key == "" {
+		return "", fmt.Errorf("invalid key")
+	}
+	return "https://public.example.com/nanollm/" + key + "?signature=test", nil
+}
+
+func (s *fakeCallDetailStore) PublicOrigin() string {
+	return "https://public.example.com"
 }
 
 func openCallLoggerTestDB(t *testing.T) *gorm.DB {

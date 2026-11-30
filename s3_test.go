@@ -215,6 +215,31 @@ func TestObjectStoreFileURLRejectsInternalPresignHost(t *testing.T) {
 	assert.NotContains(t, err.Error(), cfg.SecretAccessKey)
 }
 
+func TestObjectStoreDetailURLUsesPublicHostWithoutReading(t *testing.T) {
+	cfg := testS3Config("http://internal.example.com:9000/internal-base")
+	cfg.PublicEndpoint = "https://public.example.com:9443/public-base"
+	cfg.Prefix = "team/nanollm"
+	store, err := NewObjectStore(cfg)
+	require.NoError(t, err)
+
+	rawURL, err := store.DetailURL(context.Background(), "calls/42/request.json")
+	require.NoError(t, err)
+	assert.NotContains(t, rawURL, "internal.example.com")
+	parsed, err := url.Parse(rawURL)
+	require.NoError(t, err)
+	assert.Equal(t, "public.example.com:9443", parsed.Host)
+	assert.Equal(t, "/public-base/test-bucket/team/nanollm/calls/42/request.json", parsed.Path)
+	assert.NotEmpty(t, parsed.Query().Get("X-Amz-Signature"))
+
+	// Signing through the internal data client is a hard error, not a silently
+	// unreachable browser URL. DetailURL itself performs no object GET.
+	store.presign = s3.NewPresignClient(store.client)
+	rawURL, err = store.DetailURL(context.Background(), "calls/42/request.json")
+	require.Error(t, err)
+	assert.Empty(t, rawURL)
+	assert.Contains(t, err.Error(), "public endpoint host")
+}
+
 func TestObjectStorePublicURLIPv4UsesPathStyle(t *testing.T) {
 	cfg := testS3Config("http://127.0.0.1:9000")
 	cfg.UsePathStyle = false
@@ -377,6 +402,8 @@ func TestObjectStoreRejectsParentKeys(t *testing.T) {
 	assert.Error(t, err)
 	assert.Error(t, store.PutFile(context.Background(), "invalid", "text/plain", strings.NewReader("x"), 1))
 	_, err = store.FileURL(context.Background(), "../escape")
+	assert.Error(t, err)
+	_, err = store.DetailURL(context.Background(), "calls/../../escape")
 	assert.Error(t, err)
 }
 

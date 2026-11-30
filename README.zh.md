@@ -13,13 +13,13 @@ nanollm 是一个 OpenAI / Anthropic 兼容的 LLM 反向代理。客户端使�
 - SSE 和 Ollama NDJSON 原样透传；日志解析、归档提取不会改变发给 LLM 客户端的上游响应字节。
 - MySQL **必须可用**。每次上游尝试写入 slim `llm_call_index`，Usage 和 Calls 均只查询该表。
 - S3 兼容对象存储是**可选的详情存储**。配置后保存 request/response、manifest 和附件；完全不配置时进入仅索引降级模式，代理服务仍可用。
-- 管理端使用 Cookie 登录，不使用 LLM API Key。
+- 管理端使用 Cookie 登录，不使用 LLM API Key；Go 只输出 `app.html` 骨架与初始 JSON，Preact 按页面 hydrate，筛选时局部获取 JSON，不整页刷新。
 
 运行要求：
 
 - Go 1.27+（源码运行或构建时）；
 - MySQL 8.x，数据库账号需要连接、读写以及 `llm_call_index` 的 AutoMigrate 权限；
-- 如需详情归档，准备一个 S3 兼容 bucket 及具有 Put/Get/Head 权限的凭据；
+- 如需详情归档，准备一个 S3 兼容 bucket 及具有 Put/Get/Head 权限的凭据；默认正文直连模式还要求浏览器可达 public endpoint，并为管理端 origin 配置 CORS；
 - 如从源码构建管理端，先完成 `web/` 下的 bun/TypeScript 前端构建；官方 Dockerfile 已包含该步骤。
 
 ## 2. 快速启动
@@ -83,6 +83,9 @@ s3:
   use_path_style: true
   # false：默认生成 7 天 presign URL；true：使用公开直链，需另行配置公开读策略。
   public_read: false
+  # 可选正文流式代理回退，默认 false：浏览器直接读取 public/presign URL。
+  # 仅在无法配置浏览器 CORS 时设 true；正文会再次经过 nanollm。
+  detail_proxy: false
   presign_ttl: 168h
   # 未压缩 JSON 达到该字节数时 gzip；默认 1 MiB，0 禁用。
   gzip_threshold: 1048576
@@ -150,7 +153,8 @@ models:
 | `s3.public_endpoint` | 否 | 未设置 `public_base_url` 时，浏览器直链及独立 presign 客户端使用的完整 S3 endpoint；默认继承 `endpoint` |
 | `s3.public_base_url` | 否 | 精确 `<base>/<objectKey>` URL 前缀；objectKey 包含 `s3.prefix`，不自动添加 bucket；优先于 `public_endpoint` |
 | `s3.use_path_style` | 否 | 是否 path-style；MinIO 通常设 `true`，默认 `false` |
-| `s3.public_read` | 否 | `true` 不签名公开直链（公开 CDN 或公开读对象策略）；`false` presign，默认 `false` |
+| `s3.public_read` | 否 | `true` 不签名公开直链（公开 CDN 或公开读对象策略）；`false` presign，默认 `false`；同时用于附件和默认正文直链 |
+| `s3.detail_proxy` | 否 | 默认 `false`，浏览器直连 request/response URL；`true` 改用根路径 `GET /calls/{id}/request`、`/calls/{id}/response` 流式代理，仅用于无法配置 CORS 的环境 |
 | `s3.presign_ttl` | 否 | presign GET 有效期；默认 7 天 |
 | `s3.gzip_threshold` | 否 | JSON gzip 阈值；默认 1 MiB，0 禁用 |
 | `s3.prefix` | 否 | 所有对象统一前缀；空值时直接从 `calls/`、`files/` 开始 |
@@ -283,13 +287,12 @@ request/response 等 JSON 通过 S3 `PutObject` 流式上传。未压缩 JSON �
 
 未知长度、不可 seek 的上传流会先通过临时文件测量，再携带 `Content-Length` 上传，以兼容 MinIO 等拒绝未知长度请求的 provider；该过程不把 body 整体读入内存，请求结束后删除文件。未知长度 JSON 也先测量再判断 gzip 阈值，小流不会被无条件压缩。
 
-管理端内联预览的读取上限是 64 MiB；更大的正文仍完整保存在 S3，但 HTML 预览返回 **413 `stored object exceeds admin read limit`**。
+默认直连模式下，浏览器根据标准 HTTP `Content-Encoding` 透明解压 gzip；可选代理由对象存储 reader 透明解压 `gzip` / `x-gzip`，再流式写给浏览器，不缓冲整个正文，也没有 HTML 预览大小上限。
 
 - 默认阈值 **1 MiB（1048576 字节）**；
 - `0` **禁用 gzip**；
 - gzip 对象设置 `Content-Type: application/json` 和正确的 `Content-Encoding: gzip`；
 - 未压缩对象不会声明 gzip；
-- 管理端读取时透明解压 `gzip` / `x-gzip`；
 - 内容寻址附件按 MIME 原样保存，不走 JSON gzip 逻辑。
 
 **这些操作只针对归档副本。上游响应字节向 LLM 客户端的 pass-through 不变，归档过程也不会把客户端响应改写成附件 URL。** public/presign URL 仅用于管理端存档展示和下载。
@@ -314,14 +317,19 @@ request/response 等 JSON 通过 S3 `PutObject` 流式上传。未压缩 JSON �
 
 只要启用了 S3，缺少 `bucket`、`region`、`access_key_id`、`secret_access_key` 中任意一项都会启动失败。非法布尔值、非正 presign TTL、负 gzip 阈值、非法 prefix 或 endpoint 也会启动失败。**部分配置不会静默退化为仅索引模式。**
 
-#### 管理端按需读取
+#### 管理端按需读取与正文投递
 
 - `/usage` 和 `/calls` 列表只查 MySQL，不批量读取 S3。
-- `/calls/{id}` 打开时才读取 `meta.json` 以及有字节数的 request/response 对象，并为附件生成 URL。
-- 对象不存在，或该记录没有可用详情存储时，返回 **404 `s3_missing`**。
-- 其他对象存储读取或签名失败返回 **502 `object storage unavailable`**。
-- 详情页中的附件直接使用 public/presign URL。
+- 打开 `/calls/{id}` 时，服务端只读取小型 `meta.json` manifest。管理端 HTML 中的初始 JSON 和 `Accept: application/json` 响应都只包含 slim 元数据、附件描述符以及 request/response/附件 URL，**不包含 request/response 正文**。
+- manifest 不存在，或该记录没有可用详情存储时，返回 **404 `s3_missing`**；其他元数据读取或 URL 签名失败返回 **502 `object storage unavailable`**。
+- 默认 `s3.detail_proxy=false`：`request_url`、`response_url` 是 public/presign 对象存储 URL。浏览器分别获取 request 和 response，各自维护独立 loading/error 状态，跨域 fetch 使用 `credentials: "omit"`，不会携带管理端 Cookie；gzip 由浏览器按标准 HTTP 行为透明解压。
+- 某个正文直连 GET 返回 **403** 时，该正文会独立使用 `Accept: application/json` 重新请求 `/calls/{id}`，取得刷新后的元数据和 URL，并且**仅重试一次**。持续的对象存储错误或 CORS 失败只显示在对应正文面板。
+- 附件不会被 JavaScript fetch 进内存：图片、视频、音频分别通过 `<img>`、`<video>`、`<audio>` 直链加载，其他文件使用 `<a download>` 下载直链。
 - `/files/{sha}` 是**登录后的 302 redirect**，跳转到同一类对象存储 URL；nanollm 不代理附件字节。浏览器最终能否读取还取决于对象存在性、URL 有效期和 bucket 策略。
+
+`S3_DETAIL_PROXY=true` 或 YAML `s3.detail_proxy: true` 是仅在无法配置浏览器 CORS 时使用的可选回退。启用后，正文 URL 改为 Cookie 认证的**根路径** `GET /calls/{id}/request` 和 `GET /calls/{id}/response`，不是 `/admin/api/...`。nanollm 读取并透明解压对象后流式返回，不缓冲整个正文，也没有 HTML 预览大小上限；这些路由上的对象缺失为 404，其他对象存储失败为 502。
+
+代理**默认关闭**。启用后 request/response 正文会再次经过 nanollm，消耗服务器带宽和连接资源；能够配置 public endpoint 与 CORS 时，应优先使用默认的对象存储直连。
 
 ## 7. S3 环境变量完整说明
 
@@ -354,6 +362,7 @@ COS > OSS > MINIO
 | `S3_SECRET_ACCESS_KEY` | `s3.secret_access_key` |
 | `S3_USE_PATH_STYLE` | `s3.use_path_style`，布尔值 |
 | `S3_PUBLIC_READ` | `s3.public_read`，布尔值 |
+| `S3_DETAIL_PROXY` | `s3.detail_proxy`，布尔值，默认 `false`；可选 request/response 流式代理，单独设置此变量不会启用 S3 |
 | `S3_PRESIGN_TTL` | `s3.presign_ttl`，正 Go duration 或 `Nd` |
 | `S3_PREFIX` | `s3.prefix`；S3 通用层额外支持 |
 | `S3_GZIP_THRESHOLD` | `s3.gzip_threshold`，非负字节数；S3 通用层额外支持 |
@@ -372,7 +381,7 @@ AWS 特别注意事项：
 - AWS standard **没有 bucket 环境别名**，必须通过 YAML `s3.bucket` 或 `S3_BUCKET` 提供 bucket 并启用 AWS family。
 - 仅存在 ambient `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_REGION` 等环境凭据时，**不会自动启用 S3**；没有 YAML `s3` 块或其他可启用 S3 的变量时，这些 ambient 值被忽略。
 - 一旦启用，`region`、`access_key_id`、`secret_access_key`、`bucket` 均为必填；`endpoint` 可留空，走 AWS 默认 S3 endpoint。
-- `S3_PUBLIC_ENDPOINT`、`S3_PUBLIC_BASE_URL`、`S3_PUBLIC_READ`、`S3_PRESIGN_TTL`、`S3_PREFIX`、`S3_GZIP_THRESHOLD` 等没有 AWS/COS/OSS/MinIO 同名别名，使用通用 `S3_*` 或 YAML。
+- `S3_PUBLIC_ENDPOINT`、`S3_PUBLIC_BASE_URL`、`S3_PUBLIC_READ`、`S3_DETAIL_PROXY`、`S3_PRESIGN_TTL`、`S3_PREFIX`、`S3_GZIP_THRESHOLD` 等没有 AWS/COS/OSS/MinIO 同名别名，使用通用 `S3_*` 或 YAML。
 
 ## 8. 生产部署配置示例
 
@@ -394,6 +403,8 @@ S3_ACCESS_KEY_ID=REPLACE_ME
 S3_SECRET_ACCESS_KEY=REPLACE_ME
 S3_USE_PATH_STYLE=false
 S3_PUBLIC_READ=false
+# 可选 CORS 回退；默认 false 保持浏览器正文直连。
+S3_DETAIL_PROXY=false
 S3_PRESIGN_TTL=168h
 S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm-prod
@@ -402,7 +413,7 @@ S3_PREFIX=nanollm-prod
 检查要点：
 
 - `S3_ENDPOINT` 从 nanollm 容器/主机可达；
-- `S3_PUBLIC_ENDPOINT` 从管理员浏览器可达；省略时继承内部 endpoint，因此内网 endpoint 不一定适合作为附件 URL；
+- `S3_PUBLIC_ENDPOINT` 从管理员浏览器可达；省略时继承内部 endpoint，因此内网 endpoint 不一定适合作为附件和默认正文 URL；浏览器直连正文时，该 public endpoint 还必须允许管理端 origin 的 CORS；
 - 仅在需要 CDN/自定义域名的精确 `<base>/<objectKey>` 寻址时设置 `S3_PUBLIC_BASE_URL`；它优先于 `S3_PUBLIC_ENDPOINT`，且不会自动添加 bucket；
 - bucket 已存在，凭据具有对应 prefix 的 Put/Get/Head 权限；
 - 默认 `public_read=false` 使用 presign，无需为了附件展示把整个 bucket 公开；
@@ -410,7 +421,7 @@ S3_PREFIX=nanollm-prod
 
 ### 8.2 典型部署一：本地 MinIO 单 endpoint
 
-本地单 endpoint 场景中，URL 类配置**只设置 `S3_ENDPOINT`**，不要设置 `S3_PUBLIC_ENDPOINT` 或 `S3_PUBLIC_BASE_URL`。附件 URL 继承同一 endpoint，并按 path-style 加入 bucket：
+本地单 endpoint 场景中，URL 类配置**只设置 `S3_ENDPOINT`**，不要设置 `S3_PUBLIC_ENDPOINT` 或 `S3_PUBLIC_BASE_URL`。附件和默认 request/response 正文直链继承同一 endpoint，并按 path-style 加入 bucket：
 
 ```bash
 S3_ENDPOINT=http://127.0.0.1:9000
@@ -425,11 +436,11 @@ S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm
 ```
 
-这要求管理员浏览器也能访问该地址，例如浏览器和 MinIO 在同一台机器。远程浏览器应使用可访问的 MinIO 地址，或另设完整 public endpoint。MinIO 没有 region 别名，必须通过 `S3_REGION` 或 YAML `s3.region` 提供 region。
+这要求管理员浏览器也能访问该地址，例如浏览器和 MinIO 在同一台机器；MinIO 还必须通过 CORS 允许实际管理端 origin，presign 本身不会绕过浏览器 CORS。远程浏览器应使用可访问的 MinIO 地址，或另设完整 public endpoint 并配置等价 CORS。MinIO 没有 region 别名，必须通过 `S3_REGION` 或 YAML `s3.region` 提供 region。
 
 ### 8.3 典型部署二：腾讯 COS 内网直连 + 公网签名双 endpoint
 
-服务端通过 COS 内网 endpoint 读写，浏览器附件则使用完整独立的公网 S3 endpoint 直接签名；此模式不要设置 public base URL：
+服务端通过 COS 内网 endpoint 读写，浏览器附件和默认 request/response 正文则使用完整独立的公网 S3 endpoint 直接签名；此模式不要设置 public base URL：
 
 ```bash
 COS_ENDPOINT=https://cos-internal.example.com
@@ -445,11 +456,11 @@ S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm
 ```
 
-将两个 endpoint 和 bucket 替换为实际值。public endpoint 的 scheme、host、port、path 均可与内部 endpoint 完全不同，但必须能从浏览器访问，并接受精确公网 host/path 及所选 bucket 寻址方式的 SigV4。nanollm 直接通过 public client 签名，不会先签内网 URL 再改写。
+将两个 endpoint 和 bucket 替换为实际值。public endpoint 的 scheme、host、port、path 均可与内部 endpoint 完全不同，但必须能从浏览器访问，接受精确公网 host/path 及所选 bucket 寻址方式的 SigV4，并对正文 GET/HEAD 返回允许管理端 origin 的 COS CORS 头。nanollm 直接通过 public client 签名，不会先签内网 URL 再改写。纯内网 endpoint 不需要浏览器 CORS，因为浏览器只访问 public endpoint。
 
 ### 8.4 典型部署三：Cloudflare R2 或腾讯 CDN + public base
 
-S3 API endpoint 负责上传和读取，CDN/自定义域名 base 负责不签名的公开附件 URL：
+S3 API endpoint 负责上传和读取，CDN/自定义域名 base 负责不签名的公开附件和默认 request/response 正文直链：
 
 ```bash
 S3_ENDPOINT=https://r2-api.example.com
@@ -464,7 +475,7 @@ S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm
 ```
 
-此例附件 URL 为 `https://cdn.example.com/archive/nanollm/files/<sha256>`。其中 `nanollm/files/<sha256>` 是包含 `s3.prefix` 的 objectKey，应用不会追加 bucket 段。CDN 必须配置 origin 和 `/archive` 路径映射，使该精确 URL 对应同一个 R2 对象。`S3_PUBLIC_READ=true` 表示不签名；CDN 需允许公开读取，同时可通过 authenticated origin access 访问私有 bucket。
+此例附件 URL 为 `https://cdn.example.com/archive/nanollm/files/<sha256>`。其中 `nanollm/files/<sha256>` 是包含 `s3.prefix` 的 objectKey，应用不会追加 bucket 段。正文 URL 也按同一精确 base 规则指向 `nanollm/calls/.../request.json` 和 `response.json`。CDN 必须配置 origin 和 `/archive` 路径映射，使这些精确 URL 对应相同的 R2 对象。`S3_PUBLIC_READ=true` 表示不签名；CDN 需允许公开读取，同时可通过 authenticated origin access 访问私有 bucket。浏览器实际访问的 `https://cdn.example.com` 响应还必须允许管理端 origin 的 CORS，并保留 JSON/gzip 响应头，即使 R2 bucket 自身已配置 CORS 也不能省略这一步。
 
 腾讯 CDN 前置 COS 时，将 COS 的 S3 endpoint 设为 `S3_ENDPOINT`，沿用相同的 `S3_PUBLIC_BASE_URL` 和 `S3_PUBLIC_READ=true`。反之，如果 base 本身是接受 SigV4 的 S3 兼容端点，可设 `S3_PUBLIC_READ=false`，直接对精确 base+key URL 按配置 TTL 签名；仍不会添加 bucket，且签名后的 host/path 不能改写。
 
@@ -486,7 +497,7 @@ S3_PREFIX=nanollm
 
 ### 8.6 publicBaseURL、publicEndpoint、publicRead 与签名语义
 
-`endpoint` 用于服务端 Put/Get/Head，可以是内网地址。附件 objectKey 已包含 `s3.prefix`，例如 `nanollm/files/<sha256>`。URL 选择优先级为：
+`endpoint` 用于服务端 Put/Get/Head，可以是内网地址。附件和默认正文直链的 objectKey 已包含 `s3.prefix`，例如 `nanollm/files/<sha256>`。URL 选择优先级为：
 
 ```text
 PUBLIC_BASE_URL > PUBLIC_ENDPOINT + bucket 寻址 > ENDPOINT + bucket 寻址
@@ -508,7 +519,84 @@ AWS 两个 endpoint 均为空时，public fallback 是 `https://s3.<region>.amaz
 - 设置 `public_base_url` 且 `public_read=true` 时，返回不签名直链，适用于公开 CDN/自定义域名。CDN 必须把 `<base>/<objectKey>` 映射到相同 bucket key；CDN 使用 authenticated origin access 时，bucket 本身无需公开。
 - 未设置 base 且 `public_read=true` 时，public endpoint 直链要求 bucket/object 允许匿名公开读。此开关本身不会修改云厂商 ACL 或 CDN 配置。
 - `public_base_url` 可包含路径，但必须是完整 HTTP(S) URL，不能内嵌凭据，也不能带 query/fragment。若 S3 path-style 部署需要 bucket 路径，应由 base 自身路径或网关路由表达，应用绝不会自动追加 bucket。
-- 管理端 CSP 会加入实际选用的 public origin，但网络可达性、TLS 证书、CDN/bucket 策略和 URL 有效期仍由运维保证。
+- 管理端 CSP 的 `img-src`、`media-src`、`connect-src` 会加入实际选用的 public origin，但网络可达性、CORS、TLS 证书、CDN/bucket 策略和 URL 有效期仍由运维保证。
+
+### 8.7 正文直连所需的浏览器 CORS
+
+默认正文直连必须同时满足两个条件：**浏览器能够访问所选 public endpoint/base**，以及该端点的 CORS 允许管理端 origin。只有 presign/公开读权限而没有 CORS 时，Preact 详情页仍无法读取正文；CORS 也不会替代对象 ACL、签名、TLS 或网络可达性。CORS 要配置在浏览器实际调用的端点上；使用 CDN/自定义 public base 时，可能需要配置 CDN 响应而不只是源站 bucket。
+
+以下每个示例中的 `https://admin.example.com` 都必须替换为管理端实际 origin，包含 scheme 和非默认端口，不带路径。`AllowedMethods` 需要 `GET, HEAD`；`ExposeHeaders` 需要 `Content-Length, Content-Range, ETag`。`AllowedHeaders` 可按示例使用 `*`，也可按部署需要收窄。
+
+#### 腾讯云 COS XML
+
+可通过 COS 控制台或 `PutBucketCors` API 应用 bucket CORS。若独立 public endpoint 或 CDN 终结浏览器请求，还要在该层配置等价规则。
+
+```xml
+<CORSConfiguration>
+  <CORSRule>
+    <AllowedOrigin>https://admin.example.com</AllowedOrigin>
+    <AllowedMethod>GET</AllowedMethod>
+    <AllowedMethod>HEAD</AllowedMethod>
+    <AllowedHeader>*</AllowedHeader>
+    <ExposeHeader>Content-Length</ExposeHeader>
+    <ExposeHeader>Content-Range</ExposeHeader>
+    <ExposeHeader>ETag</ExposeHeader>
+  </CORSRule>
+</CORSConfiguration>
+```
+
+#### 阿里云 OSS XML
+
+在 OSS bucket 的 CORS 配置中（控制台或 `PutBucketCors`）使用以下规则，并先替换 origin 占位符。
+
+```xml
+<CORSConfiguration>
+  <CORSRule>
+    <AllowedOrigin>https://admin.example.com</AllowedOrigin>
+    <AllowedMethod>GET</AllowedMethod>
+    <AllowedMethod>HEAD</AllowedMethod>
+    <AllowedHeader>*</AllowedHeader>
+    <ExposeHeader>Content-Length</ExposeHeader>
+    <ExposeHeader>Content-Range</ExposeHeader>
+    <ExposeHeader>ETag</ExposeHeader>
+  </CORSRule>
+</CORSConfiguration>
+```
+
+#### MinIO / S3 XML
+
+通过 `PutBucketCors` 或等价的 MinIO 管理工作流，将标准 S3 CORS 文档应用到 bucket。继承自 `S3_ENDPOINT` 的 public endpoint 本身也必须能被浏览器访问。
+
+```xml
+<CORSConfiguration>
+  <CORSRule>
+    <AllowedOrigin>https://admin.example.com</AllowedOrigin>
+    <AllowedMethod>GET</AllowedMethod>
+    <AllowedMethod>HEAD</AllowedMethod>
+    <AllowedHeader>*</AllowedHeader>
+    <ExposeHeader>Content-Length</ExposeHeader>
+    <ExposeHeader>Content-Range</ExposeHeader>
+    <ExposeHeader>ETag</ExposeHeader>
+  </CORSRule>
+</CORSConfiguration>
+```
+
+#### Cloudflare R2 JSON
+
+可在 Cloudflare 控制台或 R2 CORS API 中使用以下 bucket CORS 数组。如果浏览器使用 CDN/自定义 public base 而不是 R2 endpoint，还要确保该 public 响应发出等价 CORS 头。
+
+```json
+[
+  {
+    "AllowedOrigins": ["https://admin.example.com"],
+    "AllowedMethods": ["GET", "HEAD"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": ["Content-Length", "Content-Range", "ETag"]
+  }
+]
+```
+
+如果 provider 和浏览器侧 CDN 都无法提供所需 CORS 响应，再启用[可选流式正文代理](#管理端按需读取与正文投递)；默认直连模式下，开启代理不能替代 public endpoint 配置。
 
 ## 9. 对象生命周期与保留策略
 
@@ -601,11 +689,17 @@ mc ilm rule add myminio/nanollm --prefix "nanollm/files/" --expire-days 30
 | `GET /` | 无 | 302 到 `/usage` |
 | `GET /login`、`POST /login` | 登录页公开 | 管理员登录；失败延迟 1 秒 |
 | `POST /logout` | Cookie | 清除会话 |
-| `GET /usage` | Cookie | Usage 表格与 Chart.js 图表 |
-| `GET /calls` | Cookie | 分页 slim 调用索引 |
-| `GET /calls/{id}` | Cookie | 按需读取 S3 详情 |
+| `GET /usage` | Cookie | Usage 表格与 Chart.js 图表；`Accept: application/json` 返回与 HTML 初始数据相同的 `PageData` |
+| `GET /calls` | Cookie | 分页 slim 调用索引；支持 `Accept: application/json` 局部导航 |
+| `GET /calls/{id}` | Cookie | 只读 `meta.json`，返回元数据与正文/附件 URL，不返回 request/response 正文 |
+| `GET /calls/{id}/request` | Cookie | 可选 `s3.detail_proxy` 根路径流式 request 正文；代理关闭时为 404 |
+| `GET /calls/{id}/response` | Cookie | 可选 `s3.detail_proxy` 根路径流式 response 正文；代理关闭时为 404 |
 | `GET /files/{sha}` | Cookie | 302 到 public/presign 附件 URL |
 | `GET /static/` | 无 | 自托管、内容哈希的静态资源，不含 secret |
+
+Go template 只执行 `web/view/app.html`，输出 HTML 骨架、`#app` 挂载点和 inert `<script type="application/json" id="nanollm-data">` 初始 `PageData`。`login`、`calls`、`usage`、`detail` 四个 Preact entry 分别 hydrate 对应页面；页面和复用视图位于 `web/src/pages/`、`web/src/components/`。普通导航得到 HTML，带 `Accept: application/json` 的请求得到同一份页面 JSON。
+
+Usage/Calls 的筛选和 Calls 分页使用局部 fetch 更新当前页面，配合 `history.pushState` / `popstate` 保留前进后退行为，**不进行全页刷新**。esbuild 将 TS/TSX entry 打包为浏览器 IIFE，PostCSS 编译 Tailwind 4 的 `main.css`，JS/CSS 都输出为 `web/dist` 下的 `[name]-[hash]` 文件，并继续通过 `go:embed` 嵌入 Go 二进制、由 `/static/` 提供。
 
 管理 Cookie 名为 `nanollm_admin`，HttpOnly、SameSite=Lax、有效期 12 小时；TLS 或 `X-Forwarded-Proto: https` 时设置 Secure。
 
@@ -614,8 +708,10 @@ mc ilm rule add myminio/nanollm --prefix "nanollm/files/" --expire-days 30
 - **启动 WARN 且没有详情**：检查是否完全未配置 S3；这是可用的仅索引降级。
 - **启动直接退出**：检查启用 S3 后四个必填值、URL、布尔值、TTL、gzip 阈值和 prefix；部分配置是 fail-fast。
 - **调用成功但 `s3_missing=true`**：上游调用仍按自身状态归类；检查对象存储网络、权限和 bucket，不要把该标记当作上游失败。
-- **详情 404**：索引存在但 `meta.json`、request/response 不存在，或该记录没有配置详情存储；也可能是 provider lifecycle 已删除对象。
-- **详情 502**：对象存储读取或 presign 失败，不等同于对象不存在。
+- **详情初始请求 404**：索引存在但 `meta.json` 不存在，或该记录没有配置详情存储；也可能是 provider lifecycle 已删除对象。代理正文路由的对象缺失同样为 404；默认直连正文则由浏览器直接显示 provider 状态。
+- **详情初始请求/代理 502**：对象存储读取或 presign 失败，不等同于对象不存在；默认直连正文失败不会由 nanollm 改写成 502。
+- **正文直连 403**：浏览器会重新获取详情元数据并仅重试一次，以处理过期 presign；重复 403 仍需检查对象策略、签名、CDN 行为或 TTL，不会无限重试。
+- **正文 CORS/preflight 失败**：在浏览器实际访问的 bucket、CDN 或自定义域名上配置 CORS，而不是只配置内部 endpoint；public endpoint 可达、对象授权与 CORS 缺一不可。
 - **附件签名失效**：确认浏览器收到的 host/path 与签名时完全一致，不要签后替换 host 或改写 path；同时检查 TTL。public base 模式签名的是精确 base+key，不会补 bucket。
 - **普通 CDN 返回 403 且 `public_read=false`**：普通 CDN 不会验证 SigV4；公开 CDN 应改为 `public_read=true` 并正确配置公开访问与 origin，或将 base 换成支持精确 URL 签名的 S3 兼容端点。
 - **公开直链 403**：`public_read=true` 不会自动开放 bucket 或 CDN；public endpoint 直链需公开读策略，CDN 直链需 CDN 公开访问及正确的 origin 权限。
@@ -638,11 +734,11 @@ Docker Hub 和 Quay 使用 `yankeguo` 命名空间，分别通过 Actions secret
 ## 12. 开发与测试
 
 ```bash
-(cd web && bun install && bun run typecheck && bun run build)
+(cd web && bun install && bun run typecheck && bun test && bun run build)
 go test ./...
 ```
 
-普通单元测试不需要外部 MySQL 或对象存储。`NANOLLM_TEST_MYSQL_DSN` 可启用 MySQL Usage series 测试，但 DSN 必须指向**可销毁的 MySQL 8.x 测试库**，因为测试会清空 `llm_call_index`。
+`bun test` 使用 happy-dom 运行 Preact 组件、局部导航、详情正文直连/403 重试和格式化测试；前端仍由 esbuild + PostCSS Tailwind 4 构建，并在 Go 构建前嵌入。普通 Go 单元测试不需要外部 MySQL 或对象存储。`NANOLLM_TEST_MYSQL_DSN` 可启用 MySQL Usage series 测试，但 DSN 必须指向**可销毁的 MySQL 8.x 测试库**，因为测试会清空 `llm_call_index`。
 
 真实 MinIO 端到端测试默认跳过，通过以下变量显式启用：
 

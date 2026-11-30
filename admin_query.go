@@ -22,22 +22,23 @@ type usageBucket struct {
 }
 
 type callListRow struct {
-	ID           string
-	CreatedAt    time.Time
-	Model        string
-	Provider     string
-	APIKeyName   string
-	InputTokens  int64
-	OutputTokens int64
-	CacheTokens  int64
-	ResponseMode string
-	TTFBMs       int64
-	FirstTokenMs int64
-	OutputSpeed  float64
-	HTTPStatus   int
-	Error        string
-	S3Missing    bool
-	HasDetail    bool
+	ID           string    `json:"id"`
+	CreatedAt    time.Time `json:"created_at"`
+	Model        string    `json:"model"`
+	Provider     string    `json:"provider"`
+	APIKeyName   string    `json:"api_key_name"`
+	InputTokens  int64     `json:"input_tokens"`
+	OutputTokens int64     `json:"output_tokens"`
+	CacheTokens  int64     `json:"cache_tokens"`
+	ResponseMode string    `json:"response_mode"`
+	TTFBMs       int64     `json:"ttfb_ms"`
+	FirstTokenMs int64     `json:"first_token_ms"`
+	OutputSpeed  float64   `json:"output_speed"`
+	HTTPStatus   int       `json:"http_status"`
+	Error        string    `json:"error"`
+	S3Missing    bool      `json:"s3_missing"`
+	HasDetail    bool      `json:"has_detail"`
+	DetailURL    string    `json:"detail_url"`
 }
 
 // outcomeSQL maps an outcome filter to a WHERE clause. The four outcomes

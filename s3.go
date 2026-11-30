@@ -382,8 +382,8 @@ func (o *ObjectStore) PublicOrigin() string {
 	return (&url.URL{Scheme: o.publicEndpoint.Scheme, Host: host}).String()
 }
 
-// FileURL returns an unauthenticated public URL when publicRead is enabled,
-// and otherwise returns a URL signed with the independent public client.
+// FileURL returns an attachment's unauthenticated public URL when publicRead
+// is enabled, and otherwise returns a URL signed with the public client.
 func (o *ObjectStore) FileURL(ctx context.Context, sha string) (string, error) {
 	if o == nil {
 		return "", errors.New("s3: object store is disabled")
@@ -391,7 +391,16 @@ func (o *ObjectStore) FileURL(ctx context.Context, sha string) (string, error) {
 	if !validS3FileSHA256(sha) {
 		return "", errors.New("s3: invalid file SHA256")
 	}
-	objectKey, err := o.objectKey(path.Join("files", sha))
+	return o.DetailURL(ctx, path.Join("files", sha))
+}
+
+// DetailURL returns a public or presigned GET URL without reading the object.
+// The handler supplies fixed request/response keys derived from the call row.
+func (o *ObjectStore) DetailURL(ctx context.Context, key string) (string, error) {
+	if o == nil {
+		return "", errors.New("s3: object store is disabled")
+	}
+	objectKey, err := o.objectKey(key)
 	if err != nil {
 		return "", err
 	}

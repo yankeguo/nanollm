@@ -19,6 +19,10 @@ mysql:
 #   use_path_style: true
 #   # true requires an anonymous-read bucket/object policy; false presigns GETs.
 #   public_read: false
+#   # false (default): browsers fetch request/response from public/presigned URLs.
+#   # true streams them through GET /calls/{id}/request|response instead. Enable
+#   # only when browser CORS cannot be configured; this uses nanollm bandwidth.
+#   detail_proxy: false
 #   presign_ttl: 168h
 #   # request/response/meta JSON at or above this byte count is gzip-compressed;
 #   # 0 disables compression. Objects larger than 1 MiB use streaming uploads.

@@ -30,6 +30,7 @@ type S3Config struct {
 	SecretAccessKey string        `yaml:"secret_access_key"`
 	UsePathStyle    bool          `yaml:"use_path_style"`
 	PublicRead      bool          `yaml:"public_read"`
+	DetailProxy     bool          `yaml:"detail_proxy"`
 	PresignTTL      time.Duration `yaml:"-"`
 	GzipThreshold   int64         `yaml:"-"`
 	Prefix          string        `yaml:"prefix"`
@@ -56,6 +57,7 @@ func (c *S3Config) UnmarshalYAML(node *yaml.Node) error {
 		SecretAccessKey string `yaml:"secret_access_key"`
 		UsePathStyle    bool   `yaml:"use_path_style"`
 		PublicRead      bool   `yaml:"public_read"`
+		DetailProxy     bool   `yaml:"detail_proxy"`
 		PresignTTL      string `yaml:"presign_ttl"`
 		GzipThreshold   *int64 `yaml:"gzip_threshold"`
 		Prefix          string `yaml:"prefix"`
@@ -74,6 +76,7 @@ func (c *S3Config) UnmarshalYAML(node *yaml.Node) error {
 		SecretAccessKey: raw.SecretAccessKey,
 		UsePathStyle:    raw.UsePathStyle,
 		PublicRead:      raw.PublicRead,
+		DetailProxy:     raw.DetailProxy,
 		Prefix:          raw.Prefix,
 		configured:      true,
 	}
@@ -113,6 +116,28 @@ func parseS3Duration(s string) (time.Duration, error) {
 type envLookup func(string) (string, bool)
 
 func (c *S3Config) applyEnv(lookup envLookup) error {
+	boolField := func(dst *bool, keys ...string) error {
+		for _, key := range keys {
+			v, ok := lookup(key)
+			if !ok || strings.TrimSpace(v) == "" {
+				continue
+			}
+			parsed, err := strconv.ParseBool(strings.TrimSpace(v))
+			if err != nil {
+				return fmt.Errorf("config: %s must be a boolean", key)
+			}
+			*dst = parsed
+			return nil
+		}
+		return nil
+	}
+	// DetailProxy does not enable object storage by itself, so parse it before
+	// the disabled-S3 early return while still allowing the environment to
+	// override YAML.
+	if err := boolField(&c.DetailProxy, "S3_DETAIL_PROXY"); err != nil {
+		return err
+	}
+
 	vendorSet := false
 	for _, key := range []string{
 		"S3_ENDPOINT", "S3_PUBLIC_ENDPOINT", "S3_PUBLIC_BASE_URL", "S3_BUCKET", "S3_REGION",
@@ -157,21 +182,6 @@ func (c *S3Config) applyEnv(lookup envLookup) error {
 	stringField(&c.SecretAccessKey, "S3_SECRET_ACCESS_KEY", []string{"AWS_SECRET_ACCESS_KEY"}, "COS_SECRET_KEY", "OSS_ACCESS_KEY_SECRET", "MINIO_SECRET_KEY")
 	stringField(&c.Prefix, "S3_PREFIX", nil)
 
-	boolField := func(dst *bool, keys ...string) error {
-		for _, key := range keys {
-			v, ok := lookup(key)
-			if !ok || strings.TrimSpace(v) == "" {
-				continue
-			}
-			parsed, err := strconv.ParseBool(strings.TrimSpace(v))
-			if err != nil {
-				return fmt.Errorf("config: %s must be a boolean", key)
-			}
-			*dst = parsed
-			return nil
-		}
-		return nil
-	}
 	if err := boolField(&c.UsePathStyle, "S3_USE_PATH_STYLE", "AWS_S3_USE_PATH_STYLE"); err != nil {
 		return err
 	}

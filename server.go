@@ -52,6 +52,13 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /usage", s.requireAdmin(http.HandlerFunc(s.handleAdminUsage)))
 	mux.Handle("GET /calls", s.requireAdmin(http.HandlerFunc(s.handleAdminCalls)))
 	mux.Handle("GET /calls/{id}", s.requireAdmin(http.HandlerFunc(s.handleAdminCall)))
+	detailProxy := func(kind string) http.Handler {
+		return s.requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			s.handleAdminDetailProxy(w, r, kind)
+		}))
+	}
+	mux.Handle("GET /calls/{id}/request", detailProxy("request"))
+	mux.Handle("GET /calls/{id}/response", detailProxy("response"))
 	mux.Handle("GET /files/{sha}", s.requireAdmin(http.HandlerFunc(s.handleAdminFile)))
 
 	// LLM routes mirror each vendor's official URL shape: the vendor host is
@@ -76,11 +83,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /ollama.com/api/chat", ochat)
 	sysone := s.requireAPIKey(&Proxy{Config: s.Config, Client: s.Client, Logger: s.Logger, Protocol: protocolTypeSafeSystemOne}, protocolTypeSafeSystemOne)
 	mux.Handle("POST /api.typesafe.ai/v1/systemone", sysone)
-	var publicOrigin string
-	if store, ok := s.Store.(interface{ PublicOrigin() string }); ok {
-		publicOrigin = store.PublicOrigin()
-	}
-	return withSecurityHeaders(mux, publicOrigin)
+	return withSecurityHeaders(mux, s.storePublicOrigin())
 }
 
 // isAdminPage reports whether a path serves the cookie-authenticated
@@ -100,10 +103,12 @@ func isAdminPage(path string) bool {
 func withSecurityHeaders(next http.Handler, publicOrigins ...string) http.Handler {
 	mediaSources := "'self'"
 	imageSources := "'self' data:"
+	connectSources := "'self'"
 	if len(publicOrigins) > 0 && strings.TrimSpace(publicOrigins[0]) != "" {
 		origin := strings.TrimSpace(publicOrigins[0])
 		mediaSources += " " + origin
 		imageSources += " " + origin
+		connectSources += " " + origin
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
@@ -118,7 +123,7 @@ func withSecurityHeaders(next http.Handler, publicOrigins ...string) http.Handle
 				"style-src 'self' 'unsafe-inline'",
 				"img-src " + imageSources,
 				"media-src " + mediaSources,
-				"connect-src 'self'",
+				"connect-src " + connectSources,
 				"form-action 'self'",
 				"base-uri 'none'",
 				"frame-ancestors 'none'",

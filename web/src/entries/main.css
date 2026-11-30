@@ -11,8 +11,8 @@
 @source "../../view";
 @source "../../src";
 
-/* Semantic aliases for the dark chrome: templates reference surface/edge
-   instead of repeating raw zinc shades. */
+/* Semantic aliases for the dark chrome: Preact components reference
+   surface/edge instead of repeating raw zinc shades. */
 @theme {
   --color-surface: var(--color-zinc-900);
   --color-edge: var(--color-zinc-800);
@@ -86,7 +86,7 @@ body {
   }
 
   /* Status badges on the calls table and the call detail header. The
-     variant class is chosen in Go by statusClass. */
+     variant class is chosen by the shared statusClass helper. */
   .badge {
     @apply inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs font-medium ring-1 ring-inset;
   }
@@ -137,9 +137,9 @@ body {
     @apply pointer-events-none opacity-40;
   }
 
-  /* Token proportion bar (inputBar in admin.go). The bar length represents
-     the full input token total; the fill is the cached share, colored like
-     the usage chart. */
+  /* Token proportion bar (TokenBar). The bar length represents the full
+     input token total; the fill is the cached share, colored like the usage
+     chart. */
   .inbar {
     @apply mt-1 h-1 w-16 overflow-hidden rounded-sm bg-sky-400/40;
   }
@@ -177,8 +177,7 @@ body {
     @apply max-h-96 overflow-auto rounded-lg border border-edge bg-zinc-950 p-3 font-mono text-xs break-words whitespace-pre-wrap text-zinc-300;
   }
 
-  /* Copy affordances wired up in admin.ts via [data-copy]: the button
-     copies the text of its previous sibling. .copybtn floats over a block
+  /* Copy affordances provided by CopyButton. .copybtn floats over a block
      (wrap it and the block in a relative group/code container); .copy-inline
      sits next to inline code. */
   .copybtn {

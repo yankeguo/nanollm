@@ -67,6 +67,7 @@ func TestS3ConfigPrecedenceAllTiers(t *testing.T) {
 		"S3_SECRET_ACCESS_KEY":  "generic-secret",
 		"S3_USE_PATH_STYLE":     "true",
 		"S3_PUBLIC_READ":        "true",
+		"S3_DETAIL_PROXY":       "true",
 		"S3_PRESIGN_TTL":        "2h",
 		"S3_GZIP_THRESHOLD":     "2048",
 		"S3_PREFIX":             "/generic/prefix/",
@@ -81,6 +82,7 @@ func TestS3ConfigPrecedenceAllTiers(t *testing.T) {
 	require.Equal(t, "generic-secret", cfg.SecretAccessKey)
 	require.True(t, cfg.UsePathStyle)
 	require.True(t, cfg.PublicRead)
+	require.True(t, cfg.DetailProxy)
 	require.Equal(t, 2*time.Hour, cfg.PresignTTL)
 	require.Equal(t, int64(2048), cfg.GzipThreshold)
 	require.Equal(t, "generic/prefix", cfg.Prefix)
@@ -190,6 +192,30 @@ gzip_threshold: 0
 	require.Equal(t, defaultS3GzipThreshold, defaults.GzipThreshold)
 }
 
+func TestS3DetailProxyConfig(t *testing.T) {
+	var cfg S3Config
+	require.NoError(t, yaml.Unmarshal([]byte(`
+bucket: example-bucket
+region: example-region-1
+access_key_id: example-access
+secret_access_key: example-secret
+detail_proxy: true
+`), &cfg))
+	require.True(t, cfg.DetailProxy)
+	require.NoError(t, cfg.applyEnv(lookupFrom(map[string]string{"S3_DETAIL_PROXY": "false"})))
+	require.False(t, cfg.DetailProxy)
+
+	var envOnly S3Config
+	require.NoError(t, envOnly.applyEnv(lookupFrom(map[string]string{"S3_DETAIL_PROXY": "true"})))
+	require.True(t, envOnly.DetailProxy)
+	require.False(t, envOnly.enabled(), "the proxy switch alone must not enable S3")
+	require.NoError(t, envOnly.validate())
+
+	var defaults S3Config
+	require.NoError(t, defaults.applyEnv(lookupFrom(nil)))
+	require.False(t, defaults.DetailProxy)
+}
+
 func TestS3ConfigValidationFailFast(t *testing.T) {
 	cfg := S3Config{configured: true}
 	err := cfg.validate()
@@ -215,6 +241,7 @@ func TestS3ConfigRejectsInvalidEnvValues(t *testing.T) {
 	for key, value := range map[string]string{
 		"S3_USE_PATH_STYLE": "sometimes",
 		"S3_PUBLIC_READ":    "perhaps",
+		"S3_DETAIL_PROXY":   "perhaps",
 		"S3_PRESIGN_TTL":    "forever",
 		"S3_GZIP_THRESHOLD": "-1",
 	} {

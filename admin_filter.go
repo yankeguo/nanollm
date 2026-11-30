@@ -1,7 +1,6 @@
 package main
 
 import (
-	"html/template"
 	"net/url"
 	"strconv"
 	"strings"
@@ -28,12 +27,6 @@ type adminFilter struct {
 	Provider string
 	APIKey   string
 	Outcome  string
-}
-
-type selectOption struct {
-	Value string
-	Label string
-	On    bool
 }
 
 type filterOptions struct {
@@ -233,45 +226,54 @@ func (f adminFilter) forUsage() adminFilter {
 	return g
 }
 
-func mergeFilterView(data map[string]any, f adminFilter, kind string, opts filterOptions) {
+func makeAdminFilterData(f adminFilter, kind string, opts filterOptions) adminFilterData {
 	ranges := []string{"24h", "7d", "30d", "90d"}
 	if kind == "calls" {
 		ranges = append([]string{"all"}, ranges...)
 	}
 	ranges = append(ranges, "custom")
-	rangeOpts := make([]selectOption, 0, len(ranges))
-	for _, rng := range ranges {
-		rangeOpts = append(rangeOpts, selectOption{Value: rng, Label: rng, On: f.Range == rng})
-	}
-	data["RangeOpts"] = rangeOpts
-	data["ModelOpts"] = mergeOption(opts.Models, f.Model)
-	data["ProviderOpts"] = mergeOption(opts.Providers, f.Provider)
-	data["KeyOpts"] = mergeOption(opts.Keys, f.APIKey)
 	tz := f.TZ
 	if tz == "" {
 		tz = "UTC"
 	}
-	data["TZone"] = tz
-	data["TZExplicit"] = f.TZ != ""
 	// RangeParam mirrors values(): omit the range hidden input when it is the
-	// kind's default so the dim-filter form does not pin it explicitly.
+	// kind's default so the dimension form does not pin it explicitly.
 	rangeParam := f.Range
 	if rangeParam == "" || (kind == "usage" && rangeParam == "7d") || (kind == "calls" && rangeParam == "all") {
 		rangeParam = ""
 	}
-	data["RangeParam"] = rangeParam
+	data := adminFilterData{
+		Action:          "/" + kind,
+		Range:           f.Range,
+		RangeOptions:    ranges,
+		RangeParam:      rangeParam,
+		Model:           f.Model,
+		Provider:        f.Provider,
+		APIKey:          f.APIKey,
+		Outcome:         f.Outcome,
+		ModelOptions:    mergeOption(opts.Models, f.Model),
+		ProviderOptions: mergeOption(opts.Providers, f.Provider),
+		KeyOptions:      mergeOption(opts.Keys, f.APIKey),
+		TZ:              tz,
+		TZExplicit:      f.TZ != "",
+	}
+	if data.ModelOptions == nil {
+		data.ModelOptions = []string{}
+	}
+	if data.ProviderOptions == nil {
+		data.ProviderOptions = []string{}
+	}
+	if data.KeyOptions == nil {
+		data.KeyOptions = []string{}
+	}
 	if f.Bounded {
 		loc := f.tzLoc()
-		data["FromLocal"] = f.From.In(loc).Format("2006-01-02T15:04")
-		data["ToLocal"] = f.To.In(loc).Format("2006-01-02T15:04")
-		data["FromRFC"] = f.From.UTC().Format(time.RFC3339)
-		data["ToRFC"] = f.To.UTC().Format(time.RFC3339)
-	} else {
-		data["FromLocal"] = ""
-		data["ToLocal"] = ""
-		data["FromRFC"] = ""
-		data["ToRFC"] = ""
+		data.FromLocal = f.From.In(loc).Format("2006-01-02T15:04")
+		data.ToLocal = f.To.In(loc).Format("2006-01-02T15:04")
+		data.FromRFC = f.From.UTC().Format(time.RFC3339)
+		data.ToRFC = f.To.UTC().Format(time.RFC3339)
 	}
+	return data
 }
 
 func mergeOption(opts []string, extra string) []string {
@@ -301,10 +303,10 @@ func pagerURL(f adminFilter, page int) string {
 // pagerItem is one slot of the calls pager: either a numbered page link or an
 // ellipsis gap.
 type pagerItem struct {
-	Num    int
-	URL    template.URL
-	Active bool
-	Gap    bool
+	Num    int    `json:"num"`
+	URL    string `json:"url"`
+	Active bool   `json:"active"`
+	Gap    bool   `json:"gap"`
 }
 
 // pagerItems builds a compact numbered window around page: the first and last
@@ -325,8 +327,7 @@ func pagerItems(f adminFilter, page, totalPages int) []pagerItem {
 		if prev > 0 && p-prev > 1 {
 			items = append(items, pagerItem{Gap: true})
 		}
-		// template.URL: built by pagerURL from our own params, same as ListQuery.
-		items = append(items, pagerItem{Num: p, URL: template.URL(pagerURL(f, p)), Active: p == page})
+		items = append(items, pagerItem{Num: p, URL: pagerURL(f, p), Active: p == page})
 		prev = p
 	}
 	return items

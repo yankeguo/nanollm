@@ -9,12 +9,6 @@ import (
 var adminFS embed.FS
 
 var adminTmpl = template.Must(template.New("").Funcs(template.FuncMap{
-	"formatNum":      formatNum,
-	"formatMs":       formatMs,
-	"formatSpeed":    formatSpeed,
-	"inputBar":       inputBar,
-	"callErrorClass": callErrorClass,
-	"statusClass":    statusClass,
-	"jsAsset":        jsAsset,
-	"cssAsset":       cssAsset,
+	"jsAsset":  jsAsset,
+	"cssAsset": cssAsset,
 }).ParseFS(adminFS, "web/view/*.html"))

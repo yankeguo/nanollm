@@ -1,8 +1,6 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"html/template"
 	"io"
@@ -12,9 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/oklog/ulid/v2"
-	"gorm.io/gorm"
 )
 
 const adminPageSize = 50
@@ -24,11 +19,11 @@ const maxAdminPage = 1_000_000
 const adminLoginFailDelay = time.Second
 
 type usageTotals struct {
-	Calls    int64
-	Input    int64
-	Output   int64
-	Cache    int64
-	Uncached int64
+	Calls    int64 `json:"calls"`
+	Input    int64 `json:"input"`
+	Output   int64 `json:"output"`
+	Cache    int64 `json:"cache"`
+	Uncached int64 `json:"uncached"`
 }
 
 type usageChart struct {
@@ -40,30 +35,6 @@ type usageChart struct {
 	Uncached    []int64   `json:"uncached"`
 	FirstToken  []float64 `json:"first_token"`
 	OutputSpeed []float64 `json:"output_speed"`
-}
-
-type callFileView struct {
-	SHA256   string
-	MimeType string
-	Size     int
-	Kind     string
-	URL      string
-}
-
-func callFileViews(files []storedCallFile, urls []string) []callFileView {
-	out := make([]callFileView, len(files))
-	for i, f := range files {
-		out[i] = callFileView{
-			SHA256:   f.SHA256,
-			MimeType: f.MimeType,
-			Size:     f.Size,
-			Kind:     fileKind(f.MimeType),
-		}
-		if i < len(urls) {
-			out[i].URL = urls[i]
-		}
-	}
-	return out
 }
 
 func (s *Server) requireDB(w http.ResponseWriter) bool {
@@ -86,13 +57,14 @@ func clampAdminPage(raw string) int {
 }
 
 func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+	page := newAdminPageData("login", "nanollm admin — sign in", "", adminFilter{})
 	switch r.Method {
 	case http.MethodGet:
 		if s.adminCookieValid(r) {
 			http.Redirect(w, r, "/usage", http.StatusFound)
 			return
 		}
-		s.renderAdmin(w, "login.html", map[string]any{"Error": ""})
+		s.renderAdmin(w, r, page)
 	case http.MethodPost:
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, "bad form", http.StatusBadRequest)
@@ -100,11 +72,8 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		if !s.checkAdminLogin(r.Form.Get("username"), r.Form.Get("password")) {
 			time.Sleep(adminLoginFailDelay)
-			// Write Content-Type before 401 so renderAdmin's later Set is a no-op
-			// on already-sent headers.
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusUnauthorized)
-			s.renderAdmin(w, "login.html", map[string]any{"Error": "invalid username or password"})
+			page.LoginError = "invalid username or password"
+			s.renderAdminStatus(w, r, page, http.StatusUnauthorized)
 			return
 		}
 		s.setAdminCookie(w, r)
@@ -166,19 +135,12 @@ func (s *Server) handleAdminUsage(w http.ResponseWriter, r *http.Request) {
 		totals.Cache += b.Cache
 		totals.Uncached += b.Uncached
 	}
-	raw, err := json.Marshal(chart)
-	if err != nil {
-		http.Error(w, "encode failed", http.StatusInternalServerError)
-		return
-	}
-	data := adminNavData("usage", f)
-	data["Filter"] = f
-	data["Kind"] = "usage"
-	data["FilterAction"] = "/usage"
-	data["Totals"] = totals
-	data["ChartJSON"] = template.JS(raw)
-	mergeFilterView(data, f, "usage", opts)
-	s.renderAdmin(w, "usage.html", data)
+	filter := makeAdminFilterData(f, "usage", opts)
+	page := newAdminPageData("usage", "nanollm admin — usage", "usage", f)
+	page.Filter = &filter
+	page.Totals = &totals
+	page.Chart = &chart
+	s.renderAdmin(w, r, page)
 }
 
 func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
@@ -212,94 +174,44 @@ func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
 	if totalPages < 1 {
 		totalPages = 1
 	}
-	data := adminNavData("calls", f)
-	data["Filter"] = f
-	data["Kind"] = "calls"
-	data["FilterAction"] = "/calls"
-	data["Rows"] = rows
-	data["Total"] = total
-	data["Page"] = page
-	data["TotalPages"] = totalPages
-	data["Pages"] = pagerItems(f, page, totalPages)
-	data["Prev"] = prev
-	data["Next"] = next
 	lv := f.values("calls")
 	if page > 1 {
 		lv.Set("page", strconv.Itoa(page))
 	}
-	// template.URL: embedded in an href, a plain string gets percent-escaped
-	// by html/template, which would break multi-param links.
-	data["ListQuery"] = template.URL(lv.Encode())
-	mergeFilterView(data, f, "calls", opts)
-	s.renderAdmin(w, "calls.html", data)
+	detailQuery := lv.Encode()
+	if rows == nil {
+		rows = []callListRow{}
+	}
+	for i := range rows {
+		rows[i].DetailURL = "/calls/" + rows[i].ID
+		if detailQuery != "" {
+			rows[i].DetailURL += "?" + detailQuery
+		}
+	}
+	filter := makeAdminFilterData(f, "calls", opts)
+	data := newAdminPageData("calls", "nanollm admin — calls", "calls", f)
+	data.Filter = &filter
+	data.Calls = &adminCallsData{
+		Rows: rows, Total: total, Page: page, TotalPages: totalPages,
+		Pages: pagerItems(f, page, totalPages), Prev: prev, Next: next,
+	}
+	s.renderAdmin(w, r, data)
 }
 
 func (s *Server) handleAdminCall(w http.ResponseWriter, r *http.Request) {
 	if !s.requireDB(w) {
 		return
 	}
-	id := r.PathValue("id")
-	if _, err := ulid.ParseStrict(id); err != nil {
-		http.NotFound(w, r)
+	detail, ok := s.loadAdminCallDetail(w, r)
+	if !ok {
 		return
-	}
-	var call LLMCallIndex
-	if err := s.DB.Where("id = ?", id).First(&call).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			http.NotFound(w, r)
-			return
-		}
-		log.Println("admin call lookup:", err)
-		http.Error(w, "query failed", http.StatusInternalServerError)
-		return
-	}
-	if s.Store == nil || call.S3Prefix == "" {
-		http.Error(w, "s3_missing: detail storage is not configured", http.StatusNotFound)
-		return
-	}
-	var meta callMeta
-	rawMeta, err := readStoreObject(r, s.Store, call.S3Prefix+"/meta.json", maxAdminMetaBytes)
-	if err == nil {
-		err = json.Unmarshal(rawMeta, &meta)
-	}
-	if err != nil {
-		writeAdminStoreError(w, call.S3Prefix+"/meta.json", err)
-		return
-	}
-	var requestJSON, responseJSON []byte
-	if call.RequestBytes > 0 {
-		requestJSON, err = readStoreObject(r, s.Store, call.S3Prefix+"/request.json", maxRequestBody)
-		if err != nil {
-			writeAdminStoreError(w, call.S3Prefix+"/request.json", err)
-			return
-		}
-	}
-	if call.ResponseBytes > 0 {
-		responseJSON, err = readStoreObject(r, s.Store, call.S3Prefix+"/response.json", maxRequestBody)
-		if err != nil {
-			writeAdminStoreError(w, call.S3Prefix+"/response.json", err)
-			return
-		}
-	}
-	urls := make([]string, len(meta.Files))
-	for i, file := range meta.Files {
-		urls[i], err = s.Store.FileURL(r.Context(), file.SHA256)
-		if err != nil {
-			writeAdminStoreError(w, file.FileKey, err)
-			return
-		}
 	}
 	f := parseAdminFilter(r.URL.Query(), time.Now().UTC(), "calls")
 	page := clampAdminPage(r.URL.Query().Get("page"))
-	data := adminNavData("calls", f)
-	data["Filter"] = f
-	data["Kind"] = "calls"
-	data["Call"] = call
-	data["RequestPretty"] = prettyJSON(requestJSON)
-	data["ResponsePretty"] = prettyJSON(responseJSON)
-	data["Files"] = callFileViews(meta.Files, urls)
-	data["CallsURL"] = pagerURL(f, page)
-	s.renderAdmin(w, "detail.html", data)
+	detail.BackURL = pagerURL(f, page)
+	data := newAdminPageData("detail", "nanollm admin — call "+detail.Call.ID, "calls", f)
+	data.Detail = &detail
+	s.renderAdmin(w, r, data)
 }
 
 const maxAdminMetaBytes = 4 << 20
@@ -349,36 +261,6 @@ func (s *Server) handleAdminFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, url, http.StatusFound)
-}
-
-func adminNavData(nav string, f adminFilter) map[string]any {
-	return map[string]any{
-		"Nav":      nav,
-		"Filter":   f,
-		"UsageURL": f.forUsage().path("usage", "/usage"),
-		"CallsURL": f.path("calls", "/calls"),
-	}
-}
-
-func prettyJSON(raw []byte) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return string(raw)
-	}
-	if s, ok := v.(string); ok {
-		return s
-	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(v); err != nil {
-		return string(raw)
-	}
-	return strings.TrimSuffix(buf.String(), "\n")
 }
 
 func tokenBarPct(part, total int64) int64 {
@@ -486,11 +368,4 @@ func commaDigits(s string) string {
 		b.WriteString(s[i : i+3])
 	}
 	return b.String()
-}
-
-func (s *Server) renderAdmin(w http.ResponseWriter, name string, data any) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := adminTmpl.ExecuteTemplate(w, name, data); err != nil {
-		log.Println("admin template:", err)
-	}
 }

@@ -94,6 +94,7 @@ type CallDetailStore interface {
 	Get(ctx context.Context, key string) (io.ReadCloser, error)
 	PutFile(ctx context.Context, sha, mime string, body io.Reader, size int64) error
 	FileURL(ctx context.Context, sha string) (string, error)
+	DetailURL(ctx context.Context, key string) (string, error)
 }
 
 func normalizeMySQLDSN(dsn string) (string, error) {
