@@ -72,6 +72,9 @@ mysql:
 s3:
   endpoint: http://minio.internal.example.com:9000
   public_endpoint: https://s3.example.com
+  # Optional exact URL prefix: <base>/<objectKey>, with no bucket segment added.
+  # Takes priority over public_endpoint. Use public_read=true for a public CDN.
+  # public_base_url: https://cdn.example.com/archive
   bucket: nanollm
   region: us-east-1
   access_key_id: REPLACE_ME
@@ -144,12 +147,13 @@ models:
 | `mysql.dsn` | yes | MySQL DSN (`user:pass@tcp(host:3306)/dbname`). Connection params are forced: `charset=utf8mb4`, `parseTime=true`, `loc=UTC`, `time_zone='UTC'` |
 | `s3` | no | Enables S3 detail storage when present. If enabled, `bucket`, `region`, `access_key_id`, and `secret_access_key` are required |
 | `s3.endpoint` | no | Full internal/programmatic `http(s)` endpoint. Empty selects the AWS S3 default endpoint |
-| `s3.public_endpoint` | no | Full browser-reachable endpoint for attachment URLs; defaults to `s3.endpoint` |
+| `s3.public_endpoint` | no | Full independent browser-reachable S3 endpoint used when `public_base_url` is unset; defaults to `s3.endpoint` |
+| `s3.public_base_url` | no | Exact HTTP(S) URL prefix for `<base>/<objectKey>`; objectKey includes `s3.prefix`, and no bucket segment is added. Takes priority over `public_endpoint` |
 | `s3.bucket` | when S3 is enabled | Bucket name |
 | `s3.region` | when S3 is enabled | Signing region, including for MinIO |
 | `s3.access_key_id` / `s3.secret_access_key` | when S3 is enabled | Static object-storage credentials |
 | `s3.use_path_style` | no | Path-style bucket addressing; normally `true` for MinIO, default `false` |
-| `s3.public_read` | no | `true` emits direct public attachment URLs and requires a public-read bucket/object policy; `false` presigns GET URLs (default) |
+| `s3.public_read` | no | `true` emits unsigned public attachment URLs (public CDN or public-read object policy required); `false` presigns GET URLs (default) |
 | `s3.presign_ttl` | no | Positive Go duration or `Nd`; default `168h` (7 days) |
 | `s3.gzip_threshold` | no | Uncompressed JSON byte count at which gzip is used; default `1048576` (1 MiB), `0` disables gzip |
 | `s3.prefix` | no | Clean relative key prefix prepended to every object; empty stores at `calls/...` and `files/...` |
@@ -347,6 +351,7 @@ Generic variables (including the two S3-only additions `S3_PREFIX` and `S3_GZIP_
 |---|---|
 | `S3_ENDPOINT` | `s3.endpoint` |
 | `S3_PUBLIC_ENDPOINT` | `s3.public_endpoint` |
+| `S3_PUBLIC_BASE_URL` | `s3.public_base_url`; exact `<base>/<objectKey>` prefix, no bucket added; overrides public-endpoint addressing |
 | `S3_BUCKET` | `s3.bucket` |
 | `S3_REGION` | `s3.region` |
 | `S3_ACCESS_KEY_ID` | `s3.access_key_id` |
@@ -368,13 +373,38 @@ Vendor aliases are:
 
 AWS standard variables have no bucket alias. Use YAML `s3.bucket` or `S3_BUCKET` to enable the AWS family. **Ambient AWS credentials/region alone do not enable S3** and are ignored when no YAML `s3` block or other recognized enabling variable exists. Once enabled, `bucket`, `region`, `access_key_id`, and `secret_access_key` are all mandatory; `endpoint` may be empty to use the AWS default. A missing bucket, incomplete credentials, invalid boolean/duration/threshold/prefix, or malformed endpoint fails startup rather than silently degrading.
 
-### Public versus internal endpoint and attachment access
+### Public URL selection and attachment access
 
-- `endpoint` is used by the server for Put/Get/Head operations. It may be an internal address.
-- `public_endpoint` is used for direct links and by an **independent presigning client**. It must be reachable by admin browsers. If omitted, it inherits `endpoint`; if both are empty for AWS, the public default is `https://s3.<region>.amazonaws.com`.
-- With `public_read: false` (the default), attachments use presigned GET URLs with `presign_ttl`, default **7 days**. Treat these URLs as temporary bearer credentials.
-- With `public_read: true`, attachments use unsigned direct URLs. The bucket/object policy must actually permit anonymous public reads; this flag does not change provider ACLs.
-- Presigning is performed against the public endpoint host itself. **Never presign using the internal endpoint and then replace the host**: SigV4 covers the host and such replacement invalidates the signature. A custom public host must also be accepted by the object-storage signing endpoint.
+`endpoint` is used by the server for Put/Get/Head operations and may be internal. For attachment URLs, `objectKey` already includes `s3.prefix` (for example `nanollm/files/<sha256>`). URL selection is:
+
+```text
+PUBLIC_BASE_URL > PUBLIC_ENDPOINT + bucket addressing > ENDPOINT + bucket addressing
+```
+
+| Priority | Configuration | Attachment URL construction |
+|---|---|---|
+| 1 | `S3_PUBLIC_BASE_URL` / `s3.public_base_url` | Exact **`<base>/<objectKey>`**. No bucket segment or virtual-host bucket is added; this mode wins even when `public_endpoint` is also set |
+| 2 | `S3_PUBLIC_ENDPOINT` / `s3.public_endpoint`, without a base URL | Public endpoint plus normal S3 bucket addressing (path-style or virtual-host) |
+| 3 | Only `S3_ENDPOINT` / `s3.endpoint` | `public_endpoint` inherits the internal endpoint, then uses normal bucket addressing |
+
+If both endpoints are empty for AWS, the fallback public endpoint is `https://s3.<region>.amazonaws.com`. `public_endpoint` is otherwise a **complete, independent browser-facing S3 endpoint**: its scheme, host, port, and base path may all differ from the internal endpoint. nanollm does not derive it by string replacement; set the full public URL explicitly when inheritance is not appropriate.
+
+Signing and public access depend on the selected mode:
+
+- `public_read=false` (default) uses presigned GET URLs with `presign_ttl`, default **7 days**. Treat them as temporary bearer credentials.
+- Without a base URL, the independent public S3 client presigns `GetObject` for the bucket/key against `public_endpoint`. **Never sign through the internal endpoint and replace the host afterward**; SigV4 covers the host.
+- With `public_base_url` and `public_read=false`, nanollm applies AWS SigV4 directly to the exact **`<base>/<objectKey>`** request. Scheme, host, port, and path remain unchanged during and after signing, and **no bucket is added**. Use this only when the base itself is an S3-compatible endpoint that accepts SigV4 for that precise host/path; an ordinary CDN will not validate this signature.
+- With `public_base_url` and `public_read=true`, nanollm returns an unsigned direct URL, intended for a public CDN/custom domain. Configure the CDN to make `<base>/<objectKey>` resolve to the same bucket key; the bucket itself need not be public when the CDN uses authenticated origin access.
+- With `public_read=true` and no base URL, the direct public-endpoint URL requires an anonymous-read bucket/object policy. This flag never changes provider ACLs or CDN configuration by itself.
+
+`public_base_url` may contain a path, but must be a full HTTP(S) URL without embedded credentials, query, or fragment. If an S3 path-style deployment requires a bucket path, any such path must be represented by the base/gateway route itself—the application never appends the bucket.
+
+Troubleshooting attachment URLs:
+
+- **Signature mismatch:** confirm the host/path sent to the browser is exactly the host/path signed; do not rewrite either after signing.
+- **403 from an ordinary CDN with `public_read=false`:** use `public_read=true` with correct CDN public/origin access, or point the base to an S3-compatible SigV4 endpoint instead.
+- **Missing or duplicated bucket path:** remember that base-URL mode adds no bucket, while public-endpoint mode applies normal bucket addressing. Check the configured base path and CDN origin/path mapping.
+- **Browser cannot reach an inherited URL:** set a complete independent `S3_PUBLIC_ENDPOINT` or `S3_PUBLIC_BASE_URL`; do not rely on an internal-only `S3_ENDPOINT`.
 
 ### Production environment checklist
 
@@ -386,6 +416,8 @@ NANOLLM_LISTEN=:8080
 
 S3_ENDPOINT=https://s3-internal.example.com
 S3_PUBLIC_ENDPOINT=https://s3.example.com
+# Optional CDN/custom-domain override; takes priority over S3_PUBLIC_ENDPOINT.
+# S3_PUBLIC_BASE_URL=https://cdn.example.com/archive
 S3_BUCKET=nanollm-prod
 S3_REGION=example-region-1
 S3_ACCESS_KEY_ID=REPLACE_ME
@@ -397,17 +429,38 @@ S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm-prod
 ```
 
-For AWS S3, `S3_BUCKET` plus `AWS_REGION` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` is sufficient; omit the endpoint to use AWS's default. For a custom S3-compatible service, set the endpoints and path-style mode required by that service.
+For AWS S3, `S3_BUCKET` plus `AWS_REGION` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` is sufficient; omit the endpoint to use AWS's default. For a custom S3-compatible service, set the endpoints and path-style mode required by that service. Set `S3_PUBLIC_BASE_URL` only when you want exact base-plus-key CDN/custom-domain addressing; it overrides `S3_PUBLIC_ENDPOINT` for attachment URLs.
 
-### Tencent COS example
+### Typical deployment 1: local MinIO with one endpoint
+
+For a local single-endpoint deployment, set **only `S3_ENDPOINT`** as the URL setting: do not set `S3_PUBLIC_ENDPOINT` or `S3_PUBLIC_BASE_URL`. Public attachment addressing inherits the same endpoint and adds the bucket in path-style form.
 
 ```bash
-COS_ENDPOINT=https://cos.example.com
+S3_ENDPOINT=http://127.0.0.1:9000
+S3_BUCKET=nanollm
+S3_REGION=us-east-1
+S3_ACCESS_KEY_ID=REPLACE_ME
+S3_SECRET_ACCESS_KEY=REPLACE_ME
+S3_USE_PATH_STYLE=true
+S3_PUBLIC_READ=false
+S3_PRESIGN_TTL=168h
+S3_GZIP_THRESHOLD=1048576
+S3_PREFIX=nanollm
+```
+
+This works when the admin browser can reach that same address (for example, browser and MinIO are on the same machine). For a remote browser, use a browser-reachable MinIO address or configure a separate full public endpoint. MinIO has no region alias; `S3_REGION` or YAML `s3.region` is mandatory.
+
+### Typical deployment 2: Tencent COS internal access plus public signing
+
+Use the COS endpoint for server-side internal access and a complete independent public S3 endpoint for browser-facing presigning. Do not set a public base URL in this dual-endpoint mode.
+
+```bash
+COS_ENDPOINT=https://cos-internal.example.com
+S3_PUBLIC_ENDPOINT=https://cos-public.example.com
 COS_BUCKET=nanollm-REPLACE_ME
 COS_REGION=ap-guangzhou
 COS_SECRET_ID=REPLACE_ME
 COS_SECRET_KEY=REPLACE_ME
-S3_PUBLIC_ENDPOINT=https://cos-public.example.com
 S3_USE_PATH_STYLE=false
 S3_PUBLIC_READ=false
 S3_PRESIGN_TTL=168h
@@ -415,7 +468,28 @@ S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm
 ```
 
-Replace the endpoint and bucket with the actual COS values. `S3_PUBLIC_ENDPOINT` is optional when `COS_ENDPOINT` is already browser-reachable.
+Replace both endpoints and the bucket with actual values. The public endpoint may differ in scheme, host, port, and path, but it must be browser-reachable and accept SigV4 for the exact public host/path and configured bucket-addressing mode. nanollm signs through this public client directly; it does not sign the internal URL and rewrite it.
+
+### Typical deployment 3: Cloudflare R2 or Tencent CDN with an exact public base
+
+Use the S3 API endpoint for uploads/reads and a CDN/custom-domain base for unsigned public attachment URLs:
+
+```bash
+S3_ENDPOINT=https://r2-api.example.com
+S3_PUBLIC_BASE_URL=https://cdn.example.com/archive
+S3_BUCKET=nanollm
+S3_REGION=auto
+S3_ACCESS_KEY_ID=REPLACE_ME
+S3_SECRET_ACCESS_KEY=REPLACE_ME
+S3_USE_PATH_STYLE=false
+S3_PUBLIC_READ=true
+S3_GZIP_THRESHOLD=1048576
+S3_PREFIX=nanollm
+```
+
+With this example, an attachment URL is `https://cdn.example.com/archive/nanollm/files/<sha256>`: `nanollm/files/<sha256>` is the objectKey (including `s3.prefix`) and no bucket segment is appended. Configure the CDN origin and `/archive` path mapping so that exact URL resolves to the same R2 object. `S3_PUBLIC_READ=true` disables signing; the CDN must permit public reads and may use authenticated origin access to a private bucket.
+
+For a Tencent CDN in front of COS, use the COS S3 endpoint as `S3_ENDPOINT` and keep the same `S3_PUBLIC_BASE_URL` / `S3_PUBLIC_READ=true` pattern. Conversely, if the base itself is an S3-compatible endpoint that accepts SigV4 on the exact base-plus-key URL, set `S3_PUBLIC_READ=false` to presign it directly with the configured TTL; no bucket is added and the signed host/path must not be rewritten.
 
 ### Aliyun OSS example
 
@@ -427,24 +501,6 @@ OSS_ACCESS_KEY_ID=REPLACE_ME
 OSS_ACCESS_KEY_SECRET=REPLACE_ME
 S3_PUBLIC_ENDPOINT=https://oss-public.example.com
 S3_USE_PATH_STYLE=false
-S3_PUBLIC_READ=false
-S3_PRESIGN_TTL=168h
-S3_GZIP_THRESHOLD=1048576
-S3_PREFIX=nanollm
-```
-
-### MinIO example
-
-MinIO has no `MINIO_REGION` alias, so set `S3_REGION` (or YAML `s3.region`). Path-style addressing is normally required.
-
-```bash
-MINIO_ENDPOINT=http://minio.internal.example.com:9000
-MINIO_BUCKET=nanollm
-MINIO_ACCESS_KEY=REPLACE_ME
-MINIO_SECRET_KEY=REPLACE_ME
-S3_REGION=us-east-1
-S3_PUBLIC_ENDPOINT=https://minio.example.com
-S3_USE_PATH_STYLE=true
 S3_PUBLIC_READ=false
 S3_PRESIGN_TTL=168h
 S3_GZIP_THRESHOLD=1048576

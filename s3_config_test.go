@@ -60,6 +60,7 @@ func TestS3ConfigPrecedenceAllTiers(t *testing.T) {
 		"AWS_S3_USE_PATH_STYLE": "false",
 		"S3_ENDPOINT":           "http://generic.example.com",
 		"S3_PUBLIC_ENDPOINT":    "https://public.example.com",
+		"S3_PUBLIC_BASE_URL":    "https://cdn.example.com/custom/base",
 		"S3_BUCKET":             "generic-bucket",
 		"S3_REGION":             "generic-region-1",
 		"S3_ACCESS_KEY_ID":      "generic-access",
@@ -73,6 +74,7 @@ func TestS3ConfigPrecedenceAllTiers(t *testing.T) {
 	require.NoError(t, cfg.applyEnv(lookupFrom(env)))
 	require.Equal(t, "http://generic.example.com", cfg.Endpoint)
 	require.Equal(t, "https://public.example.com", cfg.PublicEndpoint)
+	require.Equal(t, "https://cdn.example.com/custom/base", cfg.PublicBaseURL)
 	require.Equal(t, "generic-bucket", cfg.Bucket)
 	require.Equal(t, "generic-region-1", cfg.Region)
 	require.Equal(t, "generic-access", cfg.AccessKeyID)
@@ -166,6 +168,7 @@ func TestS3ConfigYAMLDefaultsAndZeroGzip(t *testing.T) {
 	var cfg S3Config
 	require.NoError(t, yaml.Unmarshal([]byte(`
 endpoint: http://internal.example.com
+public_base_url: https://cdn.example.com/archive
 bucket: example-bucket
 region: example-region-1
 access_key_id: example-access
@@ -177,6 +180,7 @@ gzip_threshold: 0
 	require.Equal(t, 7*24*time.Hour, cfg.PresignTTL)
 	require.Zero(t, cfg.GzipThreshold)
 	require.Equal(t, cfg.Endpoint, cfg.PublicEndpoint)
+	require.Equal(t, "https://cdn.example.com/archive", cfg.PublicBaseURL)
 	require.NoError(t, cfg.validate())
 
 	var defaults S3Config

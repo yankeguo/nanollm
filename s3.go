@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -37,6 +38,10 @@ type ObjectStore struct {
 	bucket         string
 	prefix         string
 	publicEndpoint url.URL
+	publicBaseURL  *url.URL
+	credentials    aws.CredentialsProvider
+	region         string
+	now            func() time.Time
 	publicRead     bool
 	usePathStyle   bool
 	presignTTL     time.Duration
@@ -96,6 +101,10 @@ func NewObjectStore(cfg S3Config) (*ObjectStore, error) {
 			Host:   fmt.Sprintf("s3.%s.amazonaws.com", region),
 		}
 	}
+	publicBaseURL, err := parseS3Endpoint("public base URL", cfg.PublicBaseURL)
+	if err != nil {
+		return fail(err)
+	}
 
 	loadOptions := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithRegion(region),
@@ -132,6 +141,10 @@ func NewObjectStore(cfg S3Config) (*ObjectStore, error) {
 		bucket:         cfg.Bucket,
 		prefix:         prefix,
 		publicEndpoint: *publicEndpoint,
+		publicBaseURL:  publicBaseURL,
+		credentials:    awsCfg.Credentials,
+		region:         region,
+		now:            time.Now,
 		publicRead:     cfg.PublicRead,
 		usePathStyle:   cfg.UsePathStyle,
 		presignTTL:     cfg.PresignTTL,
@@ -359,6 +372,9 @@ func (o *ObjectStore) PublicOrigin() string {
 	if o == nil {
 		return ""
 	}
+	if o.publicBaseURL != nil {
+		return (&url.URL{Scheme: o.publicBaseURL.Scheme, Host: o.publicBaseURL.Host}).String()
+	}
 	host := o.publicEndpoint.Host
 	if !o.publicUsesPathStyle() {
 		host = o.bucket + "." + host
@@ -379,26 +395,66 @@ func (o *ObjectStore) FileURL(ctx context.Context, sha string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if o.publicRead {
+	var rawURL string
+	if o.publicBaseURL != nil {
+		rawURL = o.publicObjectURL(objectKey)
+		if o.publicRead {
+			return rawURL, nil
+		}
+		rawURL, err = o.presignBaseURL(ctx, rawURL)
+	} else if o.publicRead {
 		return o.publicObjectURL(objectKey), nil
+	} else {
+		var request *v4.PresignedHTTPRequest
+		request, err = o.presign.PresignGetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String(o.bucket),
+			Key:    aws.String(objectKey),
+		}, func(options *s3.PresignOptions) {
+			options.Expires = o.presignTTL
+		})
+		if request != nil {
+			rawURL = request.URL
+		}
 	}
-	request, err := o.presign.PresignGetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(o.bucket),
-		Key:    aws.String(objectKey),
-	}, func(options *s3.PresignOptions) {
-		options.Expires = o.presignTTL
-	})
 	if err != nil {
 		return "", o.wrapError("presign", objectKey, err)
 	}
-	parsed, err := url.Parse(request.URL)
+	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return "", o.wrapError("parse presigned URL", objectKey, err)
 	}
 	if err := o.assertPublicURL(parsed); err != nil {
 		return "", err
 	}
-	return request.URL, nil
+	return rawURL, nil
+}
+
+func (o *ObjectStore) presignBaseURL(ctx context.Context, rawURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	query := req.URL.Query()
+	query.Set("X-Amz-Expires", fmt.Sprint(int64(o.presignTTL/time.Second)))
+	req.URL.RawQuery = query.Encode()
+	credentials, err := o.credentials.Retrieve(ctx)
+	if err != nil {
+		return "", err
+	}
+	signed, _, err := v4.NewSigner().PresignHTTP(
+		ctx, credentials, req, "UNSIGNED-PAYLOAD", "s3", o.region, o.now(),
+	)
+	if err != nil {
+		return "", err
+	}
+	parsed, err := url.Parse(signed)
+	if err != nil {
+		return "", err
+	}
+	if parsed.Scheme != o.publicBaseURL.Scheme || parsed.Host != o.publicBaseURL.Host || parsed.Path != req.URL.Path {
+		return "", fmt.Errorf("s3: public base URL changed during signing")
+	}
+	return signed, nil
 }
 
 // PutFile stores an attachment at files/<sha>, skipping the upload when the
@@ -508,6 +564,17 @@ func (o *ObjectStore) publicUsesPathStyle() bool {
 }
 
 func (o *ObjectStore) publicObjectURL(objectKey string) string {
+	if o.publicBaseURL != nil {
+		result := *o.publicBaseURL
+		result.Path = path.Join(result.Path, objectKey)
+		if !strings.HasPrefix(result.Path, "/") {
+			result.Path = "/" + result.Path
+		}
+		result.RawPath = ""
+		result.RawQuery = ""
+		result.Fragment = ""
+		return result.String()
+	}
 	result := o.publicEndpoint
 	parts := []string{result.Path}
 	if o.publicUsesPathStyle() {
@@ -527,6 +594,15 @@ func (o *ObjectStore) publicObjectURL(objectKey string) string {
 }
 
 func (o *ObjectStore) assertPublicURL(parsed *url.URL) error {
+	if o.publicBaseURL != nil {
+		if parsed.Host != o.publicBaseURL.Host {
+			return fmt.Errorf("s3: presigned URL host %q is not the public base URL host", parsed.Host)
+		}
+		if parsed.Scheme != o.publicBaseURL.Scheme {
+			return fmt.Errorf("s3: presigned URL scheme %q is not the public base URL scheme", parsed.Scheme)
+		}
+		return nil
+	}
 	pathStyleHost := parsed.Host == o.publicEndpoint.Host
 	virtualHost := parsed.Host == o.bucket+"."+o.publicEndpoint.Host
 	if !pathStyleHost && !virtualHost {

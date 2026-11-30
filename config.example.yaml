@@ -8,6 +8,10 @@ mysql:
 #   # for presigned attachment URLs. Both must be full http(s) URLs.
 #   endpoint: http://minio.internal:9000
 #   public_endpoint: https://s3.example.com
+#   # Optional exact URL prefix for CDN/custom domains: <base>/<key>, no bucket.
+#   # Takes priority over public_endpoint. Use public_read=true for a public CDN;
+#   # false presigns the exact base+key URL for an S3-compatible public endpoint.
+#   public_base_url: https://cdn.example.com/archive
 #   bucket: nanollm
 #   region: us-east-1
 #   access_key_id: REPLACE_ME

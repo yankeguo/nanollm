@@ -72,6 +72,24 @@ func TestMinIORealEndToEnd(t *testing.T) {
 		require.Equal(t, int64(len(large)), info.Size)
 	})
 
+	t.Run("public base URL presign without bucket path", func(t *testing.T) {
+		parsedEndpoint, err := url.Parse(endpoint)
+		require.NoError(t, err)
+		baseStore := *store
+		baseStore.publicBaseURL = &url.URL{Scheme: "http", Host: bucket + ".localhost:" + parsedEndpoint.Port()}
+		baseStore.publicRead = false
+		_, _, sha := testPNG()
+		rawURL, err := baseStore.FileURL(ctx, sha)
+		require.NoError(t, err)
+		parsed, err := url.Parse(rawURL)
+		require.NoError(t, err)
+		require.Equal(t, bucket+".localhost:"+parsedEndpoint.Port(), parsed.Host)
+		require.Equal(t, "/integration/files/"+sha, parsed.Path)
+		require.NotContains(t, parsed.Path, bucket)
+		png, _, _ := testPNG()
+		assertHTTPBodyViaEndpoint(t, rawURL, parsedEndpoint.Host, http.StatusOK, png)
+	})
+
 	t.Run("real proxy slim index admin and public image", func(t *testing.T) {
 		_, b64, sha := testPNG()
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +208,7 @@ func startTestMinIO(t *testing.T, ctx context.Context) (endpoint string, client 
 		cmd.Env = append(os.Environ(),
 			"MINIO_ROOT_USER="+testMinIORootUser,
 			"MINIO_ROOT_PASSWORD="+testMinIORootPassword,
+			"MINIO_DOMAIN=localhost",
 		)
 		cmd.Stdout = io.Discard
 		cmd.Stderr = io.Discard
@@ -218,6 +237,7 @@ func startTestMinIO(t *testing.T, ctx context.Context) (endpoint string, client 
 			"--name", name, "-p", "127.0.0.1::9000",
 			"-e", "MINIO_ROOT_USER="+testMinIORootUser,
 			"-e", "MINIO_ROOT_PASSWORD="+testMinIORootPassword,
+			"-e", "MINIO_DOMAIN=localhost",
 			image, "server", "/data")
 		output, err := cmd.CombinedOutput()
 		require.NoError(t, err, strings.TrimSpace(string(output)))
@@ -271,6 +291,23 @@ func assertHTTPBody(t *testing.T, rawURL string, status int, expected []byte) {
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	require.Equal(t, status, resp.StatusCode)
+	require.Equal(t, expected, body)
+}
+
+func assertHTTPBodyViaEndpoint(t *testing.T, rawURL, endpoint string, status int, expected []byte) {
+	t.Helper()
+	dialer := &net.Dialer{}
+	client := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, endpoint)
+		},
+	}}
+	resp, err := client.Get(rawURL)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, status, resp.StatusCode, string(body))
 	require.Equal(t, expected, body)
 }
 

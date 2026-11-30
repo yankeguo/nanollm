@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -72,6 +73,8 @@ func TestObjectStoreConfig(t *testing.T) {
 		{name: "endpoint userinfo", mutate: func(cfg *S3Config) { cfg.Endpoint = "http://user:password@internal.example.com" }},
 		{name: "endpoint query", mutate: func(cfg *S3Config) { cfg.Endpoint = "http://internal.example.com?a=b" }},
 		{name: "invalid public endpoint", mutate: func(cfg *S3Config) { cfg.PublicEndpoint = "public.example.com" }},
+		{name: "public base query", mutate: func(cfg *S3Config) { cfg.PublicBaseURL = "https://cdn.example.com/base?x=1" }},
+		{name: "public base userinfo", mutate: func(cfg *S3Config) { cfg.PublicBaseURL = "https://user:password@cdn.example.com/base" }},
 		{name: "parent prefix", mutate: func(cfg *S3Config) { cfg.Prefix = "team/../other" }},
 		{name: "negative gzip threshold", mutate: func(cfg *S3Config) { cfg.GzipThreshold = -1 }},
 	}
@@ -126,6 +129,59 @@ func TestObjectStoreFileURLUsesPublicEndpoint(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestObjectStorePublicBaseURL(t *testing.T) {
+	for _, publicRead := range []bool{true, false} {
+		t.Run(fmt.Sprintf("publicRead=%v", publicRead), func(t *testing.T) {
+			cfg := testS3Config("http://internal.example.com:9000/private")
+			cfg.PublicEndpoint = "https://public.example.com:9443/ignored"
+			cfg.PublicBaseURL = "https://cdn.example.com/custom/base/"
+			cfg.Prefix = "team/nanollm"
+			cfg.PublicRead = publicRead
+			store, err := NewObjectStore(cfg)
+			require.NoError(t, err)
+			signingTime := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+			store.now = func() time.Time { return signingTime }
+
+			rawURL, err := store.FileURL(context.Background(), testS3SHA)
+			require.NoError(t, err)
+			assert.NotContains(t, rawURL, "internal.example.com")
+			assert.NotContains(t, rawURL, "public.example.com")
+			assert.NotContains(t, rawURL, "test-bucket")
+			parsed, err := url.Parse(rawURL)
+			require.NoError(t, err)
+			assert.Equal(t, "https", parsed.Scheme)
+			assert.Equal(t, "cdn.example.com", parsed.Host)
+			assert.Equal(t, "/custom/base/team/nanollm/files/"+testS3SHA, parsed.Path)
+			assert.Equal(t, "https://cdn.example.com", store.PublicOrigin())
+			if publicRead {
+				assert.Empty(t, parsed.RawQuery)
+			} else {
+				assert.Equal(t, "604800", parsed.Query().Get("X-Amz-Expires"))
+				assert.NotEmpty(t, parsed.Query().Get("X-Amz-Signature"))
+
+				// Independently sign the exact expected base+key URL. Any host/path
+				// rewrite after signing makes the URLs differ and fails this test.
+				unsigned := "https://cdn.example.com/custom/base/team/nanollm/files/" + testS3SHA
+				req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, unsigned, nil)
+				require.NoError(t, err)
+				query := req.URL.Query()
+				query.Set("X-Amz-Expires", "604800")
+				req.URL.RawQuery = query.Encode()
+				credentials, err := store.credentials.Retrieve(context.Background())
+				require.NoError(t, err)
+				expected, _, err := v4.NewSigner().PresignHTTP(context.Background(), credentials, req, "UNSIGNED-PAYLOAD", "s3", cfg.Region, signingTime)
+				require.NoError(t, err)
+				assert.Equal(t, expected, rawURL)
+
+				// Negative control: an internal host is never accepted for this URL.
+				bad := *parsed
+				bad.Host = "internal.example.com:9000"
+				assert.Error(t, store.assertPublicURL(&bad))
+			}
+		})
 	}
 }
 

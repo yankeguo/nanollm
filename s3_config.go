@@ -23,6 +23,7 @@ const (
 type S3Config struct {
 	Endpoint        string        `yaml:"endpoint"`
 	PublicEndpoint  string        `yaml:"public_endpoint"`
+	PublicBaseURL   string        `yaml:"public_base_url"`
 	Bucket          string        `yaml:"bucket"`
 	Region          string        `yaml:"region"`
 	AccessKeyID     string        `yaml:"access_key_id"`
@@ -48,6 +49,7 @@ func (c *S3Config) UnmarshalYAML(node *yaml.Node) error {
 	type rawS3Config struct {
 		Endpoint        string `yaml:"endpoint"`
 		PublicEndpoint  string `yaml:"public_endpoint"`
+		PublicBaseURL   string `yaml:"public_base_url"`
 		Bucket          string `yaml:"bucket"`
 		Region          string `yaml:"region"`
 		AccessKeyID     string `yaml:"access_key_id"`
@@ -65,6 +67,7 @@ func (c *S3Config) UnmarshalYAML(node *yaml.Node) error {
 	*c = S3Config{
 		Endpoint:        raw.Endpoint,
 		PublicEndpoint:  raw.PublicEndpoint,
+		PublicBaseURL:   raw.PublicBaseURL,
 		Bucket:          raw.Bucket,
 		Region:          raw.Region,
 		AccessKeyID:     raw.AccessKeyID,
@@ -112,7 +115,7 @@ type envLookup func(string) (string, bool)
 func (c *S3Config) applyEnv(lookup envLookup) error {
 	vendorSet := false
 	for _, key := range []string{
-		"S3_ENDPOINT", "S3_PUBLIC_ENDPOINT", "S3_BUCKET", "S3_REGION",
+		"S3_ENDPOINT", "S3_PUBLIC_ENDPOINT", "S3_PUBLIC_BASE_URL", "S3_BUCKET", "S3_REGION",
 		"S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_USE_PATH_STYLE",
 		"S3_PUBLIC_READ", "S3_PRESIGN_TTL", "S3_PREFIX", "S3_GZIP_THRESHOLD",
 		"COS_SECRET_ID", "COS_SECRET_KEY", "COS_REGION", "COS_BUCKET", "COS_ENDPOINT",
@@ -147,6 +150,7 @@ func (c *S3Config) applyEnv(lookup envLookup) error {
 	}
 	stringField(&c.Endpoint, "S3_ENDPOINT", []string{"AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"}, "COS_ENDPOINT", "OSS_ENDPOINT", "MINIO_ENDPOINT")
 	stringField(&c.PublicEndpoint, "S3_PUBLIC_ENDPOINT", nil)
+	stringField(&c.PublicBaseURL, "S3_PUBLIC_BASE_URL", nil)
 	stringField(&c.Bucket, "S3_BUCKET", nil, "COS_BUCKET", "OSS_BUCKET", "MINIO_BUCKET")
 	stringField(&c.Region, "S3_REGION", []string{"AWS_REGION", "AWS_DEFAULT_REGION"}, "COS_REGION", "OSS_REGION")
 	stringField(&c.AccessKeyID, "S3_ACCESS_KEY_ID", []string{"AWS_ACCESS_KEY_ID"}, "COS_SECRET_ID", "OSS_ACCESS_KEY_ID", "MINIO_ACCESS_KEY")
@@ -242,6 +246,7 @@ func (c S3Config) validate() error {
 	}{
 		{"endpoint", c.Endpoint},
 		{"public_endpoint", c.PublicEndpoint},
+		{"public_base_url", c.PublicBaseURL},
 	} {
 		if item.raw == "" {
 			continue

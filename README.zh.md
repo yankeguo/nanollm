@@ -71,8 +71,11 @@ mysql:
 s3:
   # 服务端访问对象存储的 endpoint，可为内网地址；留空则走 AWS 默认 endpoint。
   endpoint: http://minio.internal.example.com:9000
-  # 管理端浏览器访问附件的 endpoint；省略时继承 endpoint。
+  # 未设置 public_base_url 时，管理端浏览器使用的独立 S3 endpoint；省略时继承 endpoint。
   public_endpoint: https://s3.example.com
+  # 可选精确 URL 前缀：<base>/<objectKey>，不会自动添加 bucket 段。
+  # 优先级高于 public_endpoint；公开 CDN 应配合 public_read=true。
+  # public_base_url: https://cdn.example.com/archive
   bucket: nanollm
   region: us-east-1
   access_key_id: REPLACE_ME
@@ -131,7 +134,7 @@ models:
 - 每个供应商至少定义一个协议块。协议块的 `url` 是完整上游 URL，不是 base URL；上游认证放入 `headers`。
 - `models[].providers` 的顺序就是故障转移顺序；每项的 `protocols` 必须是非空子集，且只能引用该供应商已经定义的协议块。
 - `providers[].model` 是供应商默认上游模型；关联的 `model` 可覆盖它；协议块内的 `model` 优先级更高。二者均为空时保留客户端模型名。
-- `public_endpoint`、`endpoint` 必须是完整的 HTTP/HTTPS URL，不能内嵌用户名密码；对象存储 endpoint 不接受 query 或 fragment。
+- `public_base_url`、`public_endpoint`、`endpoint` 必须是完整的 HTTP/HTTPS URL，不能内嵌用户名密码，也不能带 query 或 fragment。
 - `presign_ttl` 必须为正，可写 Go duration（如 `2h`、`168h`）或天数（如 `7d`）；默认 `168h`。
 - `gzip_threshold` 必须是非负整数，默认 `1048576`；`prefix` 必须是干净的相对 key 前缀，不能含父目录跳转。
 
@@ -144,9 +147,10 @@ models:
 | `s3.access_key_id` | 启用 S3 时必填 | 静态访问凭据 ID |
 | `s3.secret_access_key` | 启用 S3 时必填 | 静态访问凭据 secret |
 | `s3.endpoint` | 否 | 服务端 Put/Get/Head 使用的 endpoint；空值走 AWS 默认 |
-| `s3.public_endpoint` | 否 | 浏览器直链及独立 presign 客户端使用的 endpoint；默认继承 `endpoint` |
+| `s3.public_endpoint` | 否 | 未设置 `public_base_url` 时，浏览器直链及独立 presign 客户端使用的完整 S3 endpoint；默认继承 `endpoint` |
+| `s3.public_base_url` | 否 | 精确 `<base>/<objectKey>` URL 前缀；objectKey 包含 `s3.prefix`，不自动添加 bucket；优先于 `public_endpoint` |
 | `s3.use_path_style` | 否 | 是否 path-style；MinIO 通常设 `true`，默认 `false` |
-| `s3.public_read` | 否 | `true` 公开直链，`false` presign；默认 `false` |
+| `s3.public_read` | 否 | `true` 不签名公开直链（公开 CDN 或公开读对象策略）；`false` presign，默认 `false` |
 | `s3.presign_ttl` | 否 | presign GET 有效期；默认 7 天 |
 | `s3.gzip_threshold` | 否 | JSON gzip 阈值；默认 1 MiB，0 禁用 |
 | `s3.prefix` | 否 | 所有对象统一前缀；空值时直接从 `calls/`、`files/` 开始 |
@@ -343,6 +347,7 @@ COS > OSS > MINIO
 |---|---|
 | `S3_ENDPOINT` | `s3.endpoint` |
 | `S3_PUBLIC_ENDPOINT` | `s3.public_endpoint` |
+| `S3_PUBLIC_BASE_URL` | `s3.public_base_url`；精确 `<base>/<objectKey>` 前缀，不添加 bucket，优先于 public endpoint 寻址 |
 | `S3_BUCKET` | `s3.bucket` |
 | `S3_REGION` | `s3.region` |
 | `S3_ACCESS_KEY_ID` | `s3.access_key_id` |
@@ -367,7 +372,7 @@ AWS 特别注意事项：
 - AWS standard **没有 bucket 环境别名**，必须通过 YAML `s3.bucket` 或 `S3_BUCKET` 提供 bucket 并启用 AWS family。
 - 仅存在 ambient `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_REGION` 等环境凭据时，**不会自动启用 S3**；没有 YAML `s3` 块或其他可启用 S3 的变量时，这些 ambient 值被忽略。
 - 一旦启用，`region`、`access_key_id`、`secret_access_key`、`bucket` 均为必填；`endpoint` 可留空，走 AWS 默认 S3 endpoint。
-- `S3_PUBLIC_READ`、`S3_PRESIGN_TTL`、`S3_PREFIX`、`S3_GZIP_THRESHOLD` 等没有 AWS/COS/OSS/MinIO 同名别名，使用通用 `S3_*` 或 YAML。
+- `S3_PUBLIC_ENDPOINT`、`S3_PUBLIC_BASE_URL`、`S3_PUBLIC_READ`、`S3_PRESIGN_TTL`、`S3_PREFIX`、`S3_GZIP_THRESHOLD` 等没有 AWS/COS/OSS/MinIO 同名别名，使用通用 `S3_*` 或 YAML。
 
 ## 8. 生产部署配置示例
 
@@ -381,6 +386,8 @@ NANOLLM_LISTEN=:8080
 
 S3_ENDPOINT=https://s3-internal.example.com
 S3_PUBLIC_ENDPOINT=https://s3.example.com
+# 可选 CDN/自定义域名精确前缀；设置后优先于 S3_PUBLIC_ENDPOINT。
+# S3_PUBLIC_BASE_URL=https://cdn.example.com/archive
 S3_BUCKET=nanollm-prod
 S3_REGION=example-region-1
 S3_ACCESS_KEY_ID=REPLACE_ME
@@ -396,19 +403,41 @@ S3_PREFIX=nanollm-prod
 
 - `S3_ENDPOINT` 从 nanollm 容器/主机可达；
 - `S3_PUBLIC_ENDPOINT` 从管理员浏览器可达；省略时继承内部 endpoint，因此内网 endpoint 不一定适合作为附件 URL；
+- 仅在需要 CDN/自定义域名的精确 `<base>/<objectKey>` 寻址时设置 `S3_PUBLIC_BASE_URL`；它优先于 `S3_PUBLIC_ENDPOINT`，且不会自动添加 bucket；
 - bucket 已存在，凭据具有对应 prefix 的 Put/Get/Head 权限；
 - 默认 `public_read=false` 使用 presign，无需为了附件展示把整个 bucket 公开；
 - 使用 AWS 默认 endpoint 时可不设置 `S3_ENDPOINT`，但仍必须设置 bucket、region 和完整凭据。
 
-### 8.2 腾讯云 COS
+### 8.2 典型部署一：本地 MinIO 单 endpoint
+
+本地单 endpoint 场景中，URL 类配置**只设置 `S3_ENDPOINT`**，不要设置 `S3_PUBLIC_ENDPOINT` 或 `S3_PUBLIC_BASE_URL`。附件 URL 继承同一 endpoint，并按 path-style 加入 bucket：
 
 ```bash
-COS_ENDPOINT=https://cos.example.com
+S3_ENDPOINT=http://127.0.0.1:9000
+S3_BUCKET=nanollm
+S3_REGION=us-east-1
+S3_ACCESS_KEY_ID=REPLACE_ME
+S3_SECRET_ACCESS_KEY=REPLACE_ME
+S3_USE_PATH_STYLE=true
+S3_PUBLIC_READ=false
+S3_PRESIGN_TTL=168h
+S3_GZIP_THRESHOLD=1048576
+S3_PREFIX=nanollm
+```
+
+这要求管理员浏览器也能访问该地址，例如浏览器和 MinIO 在同一台机器。远程浏览器应使用可访问的 MinIO 地址，或另设完整 public endpoint。MinIO 没有 region 别名，必须通过 `S3_REGION` 或 YAML `s3.region` 提供 region。
+
+### 8.3 典型部署二：腾讯 COS 内网直连 + 公网签名双 endpoint
+
+服务端通过 COS 内网 endpoint 读写，浏览器附件则使用完整独立的公网 S3 endpoint 直接签名；此模式不要设置 public base URL：
+
+```bash
+COS_ENDPOINT=https://cos-internal.example.com
+S3_PUBLIC_ENDPOINT=https://cos-public.example.com
 COS_BUCKET=nanollm-REPLACE_ME
 COS_REGION=ap-guangzhou
 COS_SECRET_ID=REPLACE_ME
 COS_SECRET_KEY=REPLACE_ME
-S3_PUBLIC_ENDPOINT=https://cos-public.example.com
 S3_USE_PATH_STYLE=false
 S3_PUBLIC_READ=false
 S3_PRESIGN_TTL=168h
@@ -416,9 +445,30 @@ S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm
 ```
 
-将 endpoint、bucket、region 替换为实际 COS 值。如果 `COS_ENDPOINT` 已能被浏览器直接访问，可省略独立的 `S3_PUBLIC_ENDPOINT`。
+将两个 endpoint 和 bucket 替换为实际值。public endpoint 的 scheme、host、port、path 均可与内部 endpoint 完全不同，但必须能从浏览器访问，并接受精确公网 host/path 及所选 bucket 寻址方式的 SigV4。nanollm 直接通过 public client 签名，不会先签内网 URL 再改写。
 
-### 8.3 阿里云 OSS
+### 8.4 典型部署三：Cloudflare R2 或腾讯 CDN + public base
+
+S3 API endpoint 负责上传和读取，CDN/自定义域名 base 负责不签名的公开附件 URL：
+
+```bash
+S3_ENDPOINT=https://r2-api.example.com
+S3_PUBLIC_BASE_URL=https://cdn.example.com/archive
+S3_BUCKET=nanollm
+S3_REGION=auto
+S3_ACCESS_KEY_ID=REPLACE_ME
+S3_SECRET_ACCESS_KEY=REPLACE_ME
+S3_USE_PATH_STYLE=false
+S3_PUBLIC_READ=true
+S3_GZIP_THRESHOLD=1048576
+S3_PREFIX=nanollm
+```
+
+此例附件 URL 为 `https://cdn.example.com/archive/nanollm/files/<sha256>`。其中 `nanollm/files/<sha256>` 是包含 `s3.prefix` 的 objectKey，应用不会追加 bucket 段。CDN 必须配置 origin 和 `/archive` 路径映射，使该精确 URL 对应同一个 R2 对象。`S3_PUBLIC_READ=true` 表示不签名；CDN 需允许公开读取，同时可通过 authenticated origin access 访问私有 bucket。
+
+腾讯 CDN 前置 COS 时，将 COS 的 S3 endpoint 设为 `S3_ENDPOINT`，沿用相同的 `S3_PUBLIC_BASE_URL` 和 `S3_PUBLIC_READ=true`。反之，如果 base 本身是接受 SigV4 的 S3 兼容端点，可设 `S3_PUBLIC_READ=false`，直接对精确 base+key URL 按配置 TTL 签名；仍不会添加 bucket，且签名后的 host/path 不能改写。
+
+### 8.5 阿里云 OSS
 
 ```bash
 OSS_ENDPOINT=https://oss.example.com
@@ -434,31 +484,31 @@ S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm
 ```
 
-### 8.4 MinIO
+### 8.6 publicBaseURL、publicEndpoint、publicRead 与签名语义
 
-MinIO 没有 `MINIO_REGION` 别名，必须另设 `S3_REGION` 或 YAML `s3.region`，并通常启用 path-style：
+`endpoint` 用于服务端 Put/Get/Head，可以是内网地址。附件 objectKey 已包含 `s3.prefix`，例如 `nanollm/files/<sha256>`。URL 选择优先级为：
 
-```bash
-MINIO_ENDPOINT=http://minio.internal.example.com:9000
-MINIO_BUCKET=nanollm
-MINIO_ACCESS_KEY=REPLACE_ME
-MINIO_SECRET_KEY=REPLACE_ME
-S3_REGION=us-east-1
-S3_PUBLIC_ENDPOINT=https://minio.example.com
-S3_USE_PATH_STYLE=true
-S3_PUBLIC_READ=false
-S3_PRESIGN_TTL=168h
-S3_GZIP_THRESHOLD=1048576
-S3_PREFIX=nanollm
+```text
+PUBLIC_BASE_URL > PUBLIC_ENDPOINT + bucket 寻址 > ENDPOINT + bucket 寻址
 ```
 
-### 8.5 publicRead、presign 与 public endpoint
+| 优先级 | 配置 | URL 构造 |
+|---|---|---|
+| 1 | `S3_PUBLIC_BASE_URL` / `s3.public_base_url` | 精确 **`<base>/<objectKey>`**；不添加 bucket 段或 virtual-host bucket，即使同时设置 public endpoint 也优先使用 base |
+| 2 | 未设 base，设置 `S3_PUBLIC_ENDPOINT` / `s3.public_endpoint` | public endpoint 加正常 S3 bucket 寻址（path-style 或 virtual-host） |
+| 3 | 仅设置 `S3_ENDPOINT` / `s3.endpoint` | public endpoint 继承内部 endpoint，再加正常 bucket 寻址 |
 
-- `public_read=false`（默认）：为附件生成 presign GET URL，默认有效期 **7 天**，可用 `S3_PRESIGN_TTL` / `s3.presign_ttl` 调整。presign URL 相当于临时访问凭据，不要写入公开日志或转发给无关人员。
-- `public_read=true`：生成不带签名的公开直链。**必须另行配置允许匿名公网读取的 bucket/object 策略**；此开关本身不会修改云厂商 ACL。
-- `public_endpoint` 使用独立的 public client 进行签名，签名 host 就是 public endpoint host。
-- **不能先用内部 endpoint 签名，再替换 URL host。** SigV4 覆盖 host，签名后替换会导致签名失效。自定义 public host 必须是对象存储签名服务能够接受的 host。
-- 管理端 CSP 会加入配置推导出的对象存储 public origin，但网络可达性、TLS 证书、bucket 策略和 URL 有效期仍由运维保证。
+AWS 两个 endpoint 均为空时，public fallback 是 `https://s3.<region>.amazonaws.com`。`public_endpoint` 是**完整独立的浏览器侧 S3 endpoint**，scheme、host、port、base path 都可与内部 endpoint 不同；nanollm 不会通过字符串替换从内网地址推导它，需要公网分离时必须显式填写完整 URL。
+
+签名与公开访问规则：
+
+- `public_read=false`（默认）生成 presign GET URL，默认有效期 **7 天**，可用 `S3_PRESIGN_TTL` / `s3.presign_ttl` 调整。presign URL 相当于临时访问凭据。
+- 未设置 base 时，独立 public S3 client 针对 public endpoint 上的 bucket/key 生成 `GetObject` 签名。**不能先通过内部 endpoint 签名再替换 host**，SigV4 覆盖 host。
+- 设置 `public_base_url` 且 `public_read=false` 时，直接对精确 **`<base>/<objectKey>`** 请求执行 AWS SigV4；scheme、host、port、path 在签名前后均不改变，**不添加 bucket**。只有 base 本身是接受该精确 host/path 签名的 S3 兼容端点时才可使用，普通 CDN 不会验证此签名。
+- 设置 `public_base_url` 且 `public_read=true` 时，返回不签名直链，适用于公开 CDN/自定义域名。CDN 必须把 `<base>/<objectKey>` 映射到相同 bucket key；CDN 使用 authenticated origin access 时，bucket 本身无需公开。
+- 未设置 base 且 `public_read=true` 时，public endpoint 直链要求 bucket/object 允许匿名公开读。此开关本身不会修改云厂商 ACL 或 CDN 配置。
+- `public_base_url` 可包含路径，但必须是完整 HTTP(S) URL，不能内嵌凭据，也不能带 query/fragment。若 S3 path-style 部署需要 bucket 路径，应由 base 自身路径或网关路由表达，应用绝不会自动追加 bucket。
+- 管理端 CSP 会加入实际选用的 public origin，但网络可达性、TLS 证书、CDN/bucket 策略和 URL 有效期仍由运维保证。
 
 ## 9. 对象生命周期与保留策略
 
@@ -566,8 +616,11 @@ mc ilm rule add myminio/nanollm --prefix "nanollm/files/" --expire-days 30
 - **调用成功但 `s3_missing=true`**：上游调用仍按自身状态归类；检查对象存储网络、权限和 bucket，不要把该标记当作上游失败。
 - **详情 404**：索引存在但 `meta.json`、request/response 不存在，或该记录没有配置详情存储；也可能是 provider lifecycle 已删除对象。
 - **详情 502**：对象存储读取或 presign 失败，不等同于对象不存在。
-- **附件签名失效**：确认 presign 直接使用 public endpoint host，不要签后替换 host；同时检查 TTL。
-- **公开直链 403**：`public_read=true` 不会自动开放 bucket，需配置公开读策略；私有 bucket 应改回 presign。
+- **附件签名失效**：确认浏览器收到的 host/path 与签名时完全一致，不要签后替换 host 或改写 path；同时检查 TTL。public base 模式签名的是精确 base+key，不会补 bucket。
+- **普通 CDN 返回 403 且 `public_read=false`**：普通 CDN 不会验证 SigV4；公开 CDN 应改为 `public_read=true` 并正确配置公开访问与 origin，或将 base 换成支持精确 URL 签名的 S3 兼容端点。
+- **公开直链 403**：`public_read=true` 不会自动开放 bucket 或 CDN；public endpoint 直链需公开读策略，CDN 直链需 CDN 公开访问及正确的 origin 权限。
+- **bucket 路径缺失或重复**：base 模式不自动添加 bucket，public endpoint 模式才按 path-style/virtual-host 做 bucket 寻址；检查 base 路径及 CDN origin/path 映射。
+- **浏览器无法访问继承的附件 URL**：不要依赖仅内网可达的 `S3_ENDPOINT`，显式设置完整独立的 `S3_PUBLIC_ENDPOINT` 或 `S3_PUBLIC_BASE_URL`。
 - **lifecycle 后 MySQL 行仍在**：这是预期行为，provider 只清理对象，不清理索引。
 
 ## 11. Docker 镜像与发布
