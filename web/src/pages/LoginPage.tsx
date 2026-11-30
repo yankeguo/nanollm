@@ -1,24 +1,99 @@
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { PageData } from "../types";
 import { Head } from "../components/Head";
+import { Brand } from "../components/States";
 
 export function LoginPage({ initial }: { initial: PageData }) {
+  const [visible, setVisible] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const password = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (password.current) password.current.type = visible ? "text" : "password";
+  }, [visible]);
+  const invalid = Boolean(initial.login_error);
   return (
     <>
       <Head title={initial.title} />
-      <form class="card w-[min(380px,92vw)] shadow-xl shadow-black/40 ring-1 ring-indigo-400/10" method="post" action="/login">
-        <div class="flex flex-col gap-4 p-8">
-          <div class="mb-1 h-0.5 w-10 rounded-full bg-indigo-400/70" />
-          <div class="-mt-2 mb-1 flex flex-col items-start gap-2">
-            <span class="icon-[lucide--zap] text-3xl text-indigo-400" />
-            <h1 class="text-xl font-semibold tracking-tight text-white">nanollm</h1>
-            <p class="-mt-2 text-sm text-zinc-500">Admin sign in</p>
+      <main class="flex min-h-screen w-full items-center justify-center px-4 py-10">
+        <div class="w-full max-w-md">
+          <div class="mb-8 flex flex-col items-center text-center">
+            <Brand />
+            <p class="mt-4 text-sm leading-6 text-fg-muted">A clear view of your LLM traffic, usage, and call archives.</p>
           </div>
-          {initial.login_error && <p class="flex items-center gap-2 rounded-lg bg-red-500/10 px-3 py-2 text-sm text-red-300 ring-1 ring-red-500/30 ring-inset"><span class="icon-[lucide--circle-alert] shrink-0" /> {initial.login_error}</p>}
-          <div><label class="mb-1.5 block text-sm font-medium text-zinc-300" for="username"><span class="icon-[lucide--user] text-zinc-500" /> Username</label><input class="input" id="username" name="username" autocomplete="username" required autofocus /></div>
-          <div><label class="mb-1.5 block text-sm font-medium text-zinc-300" for="password"><span class="icon-[lucide--lock] text-zinc-500" /> Password</label><input class="input" id="password" type="password" name="password" autocomplete="current-password" required /></div>
-          <button type="submit" class="btn btn-primary mt-1"><span class="icon-[lucide--log-in]" /> Sign in</button>
+          <form
+            class="card shadow-lg"
+            method="post"
+            action="/login"
+            onSubmit={(event) => {
+              if (event.currentTarget.checkValidity()) setSubmitting(true);
+            }}
+          >
+            <div class="card-body p-7 sm:p-8">
+              <div class="mb-6">
+                <p class="eyebrow mb-2">Admin console</p>
+                <h1 class="text-2xl font-semibold tracking-tight text-fg">Welcome back</h1>
+                <p class="mt-1.5 text-sm text-fg-muted">Sign in to continue to your dashboard.</p>
+              </div>
+              {initial.login_error && (
+                <p id="login-error" class="error-card mb-5" role="alert">
+                  <span class="icon-[lucide--circle-alert] shrink-0" aria-hidden="true" />
+                  <span>{initial.login_error}</span>
+                </p>
+              )}
+              <div class="mb-4">
+                <label class="field-label" for="username">Username</label>
+                <div class="relative">
+                  <span class="icon-[lucide--user] pointer-events-none absolute top-3 left-3 text-fg-subtle" aria-hidden="true" />
+                  <input
+                    class={`input pl-9${invalid ? " input-error" : ""}`}
+                    id="username"
+                    name="username"
+                    autocomplete="username"
+                    required
+                    autofocus
+                    readOnly={submitting}
+                    aria-invalid={invalid || undefined}
+                    aria-describedby={invalid ? "login-error" : undefined}
+                  />
+                </div>
+              </div>
+              <div class="mb-6">
+                <label class="field-label" for="password">Password</label>
+                <div class="relative">
+                  <span class="icon-[lucide--lock-keyhole] pointer-events-none absolute top-3 left-3 text-fg-subtle" aria-hidden="true" />
+                  <input
+                    class={`input px-9${invalid ? " input-error" : ""}`}
+                    id="password"
+                    ref={password}
+                    type="password"
+                    name="password"
+                    autocomplete="current-password"
+                    required
+                    readOnly={submitting}
+                    aria-invalid={invalid || undefined}
+                    aria-describedby={invalid ? "login-error" : undefined}
+                  />
+                  <button
+                    type="button"
+                    class="absolute top-1 right-1 inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-fg-subtle hover:bg-surface-raised hover:text-fg"
+                    aria-label={visible ? "Hide password" : "Show password"}
+                    aria-pressed={visible}
+                    disabled={submitting}
+                    onClick={() => setVisible((value) => !value)}
+                  >
+                    <span class={visible ? "icon-[lucide--eye-off]" : "icon-[lucide--eye]"} />
+                  </button>
+                </div>
+              </div>
+              <button type="submit" class="btn btn-primary w-full" disabled={submitting} aria-busy={submitting}>
+                <span class={submitting ? "icon-[lucide--loader-circle] animate-spin" : "icon-[lucide--log-in]"} aria-hidden="true" />
+                {submitting ? "Signing in…" : "Sign in"}
+              </button>
+              <p class="mt-5 flex items-center justify-center gap-1.5 text-xs text-fg-subtle"><span class="icon-[lucide--shield-check]" /> Protected admin access</p>
+            </div>
+          </form>
         </div>
-      </form>
+      </main>
     </>
   );
 }

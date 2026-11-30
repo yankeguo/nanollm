@@ -1,194 +1,428 @@
 /* Tailwind v4 + Iconify lucide icons (build-time SVG masks, no runtime
-   requests). Full import — preflight included — since Bootstrap is gone.
-   The source("../..") base pins automatic content detection to the web/
-   directory (relative to this file): without it the detection base depends
-   on the build's working directory, and a Docker stage whose layout does not
-   mirror the repo can end up scanning the container's whole filesystem and
-   hanging. The explicit @source globs below never escape web/ for the same
-   reason — keep them that way (the Dockerfile mirrors this layout). */
+   requests). Keep the scan bases inside web/ so Docker and local builds agree. */
 @import "tailwindcss" source("../..");
 @plugin "@iconify/tailwind4";
 @source "../../view";
 @source "../../src";
 
-/* Semantic aliases for the dark chrome: Preact components reference
-   surface/edge instead of repeating raw zinc shades. */
-@theme {
-  --color-surface: var(--color-zinc-900);
-  --color-edge: var(--color-zinc-800);
+:root {
+  color-scheme: light;
+  --canvas: #f4f7f9;
+  --surface: #ffffff;
+  --surface-raised: #f8fafb;
+  --surface-inset: #eef3f5;
+  --edge: #d8e1e5;
+  --edge-strong: #b7c5cb;
+  --fg: #17242b;
+  --fg-muted: #4c606a;
+  --fg-subtle: #5b6f78;
+  --accent: #0f766e;
+  --accent-hover: #115e59;
+  --accent-soft: #d9f3ef;
+  --on-accent: #ffffff;
+  --success: #167149;
+  --success-soft: #ddf3e7;
+  --warning: #92510a;
+  --warning-soft: #fff0d2;
+  --danger: #b42335;
+  --danger-soft: #fde8eb;
+  --info: #126694;
+  --info-soft: #e0f1fa;
+  --violet: #7154b8;
+  --chart-grid: #dfe7ea;
+  --chart-tick: #5b6f78;
+  --tooltip-bg: #17242b;
+  --tooltip-fg: #f4f7f9;
+  --shadow-color: 20 42 50;
 }
 
-:root {
-  color-scheme: dark;
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --canvas: #0a0f13;
+    --surface: #11191f;
+    --surface-raised: #172229;
+    --surface-inset: #0c1318;
+    --edge: #26353e;
+    --edge-strong: #40545f;
+    --fg: #e6edf0;
+    --fg-muted: #a7b6bd;
+    --fg-subtle: #8799a2;
+    --accent: #5eead4;
+    --accent-hover: #99f6e4;
+    --accent-soft: #123b38;
+    --on-accent: #062622;
+    --success: #6ee7b7;
+    --success-soft: #12372c;
+    --warning: #fcd34d;
+    --warning-soft: #3a2d12;
+    --danger: #fda4af;
+    --danger-soft: #3d1c25;
+    --info: #7dd3fc;
+    --info-soft: #123248;
+    --violet: #c4b5fd;
+    --chart-grid: #26353e;
+    --chart-tick: #8799a2;
+    --tooltip-bg: #17242b;
+    --tooltip-fg: #f4f7f9;
+    --shadow-color: 0 0 0;
+  }
+}
+
+@theme inline {
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-surface-raised: var(--surface-raised);
+  --color-surface-inset: var(--surface-inset);
+  --color-edge: var(--edge);
+  --color-edge-strong: var(--edge-strong);
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-subtle: var(--fg-subtle);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-on-accent: var(--on-accent);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-violet: var(--violet);
+  --font-sans: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1rem;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.375rem;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5rem;
+  --text-lg: 1.125rem;
+  --text-lg--line-height: 1.75rem;
+  --text-xl: 1.25rem;
+  --text-xl--line-height: 1.75rem;
+  --text-2xl: 1.5rem;
+  --text-2xl--line-height: 2rem;
+  --text-3xl: 1.875rem;
+  --text-3xl--line-height: 2.25rem;
+  --spacing-1: 0.25rem;
+  --spacing-2: 0.5rem;
+  --spacing-3: 0.75rem;
+  --spacing-4: 1rem;
+  --spacing-5: 1.25rem;
+  --spacing-6: 1.5rem;
+  --spacing-8: 2rem;
+  --spacing-10: 2.5rem;
+  --spacing-12: 3rem;
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+  --shadow-sm: 0 1px 2px rgb(var(--shadow-color) / 0.06);
+  --shadow-md: 0 8px 24px rgb(var(--shadow-color) / 0.09);
+  --shadow-lg: 0 20px 50px rgb(var(--shadow-color) / 0.14);
+  --shadow-glow: 0 0 0 4px var(--accent-soft);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+* {
+  border-color: var(--edge);
+}
+
+html {
+  min-width: 320px;
+  background: var(--canvas);
+  scroll-behavior: smooth;
 }
 
 body {
-  background-color: var(--color-zinc-950);
-  /* Faint indigo glow at the top of the page; keeps the dark theme readable. */
-  background-image: radial-gradient(
-    ellipse 80% 50% at 50% -20%,
-    rgb(99 102 241 / 0.08),
-    transparent
-  );
+  min-height: 100vh;
+  background-color: var(--canvas);
+  background-image: radial-gradient(ellipse 65% 32rem at 15% -12rem, var(--accent-soft), transparent);
   background-repeat: no-repeat;
-  color: var(--color-zinc-200);
+  color: var(--fg);
+  font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
-/* Mask icons are inline-block boxes; nudge them onto the text baseline. */
+::selection {
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+:where(button, a, input, select, textarea) {
+  transition-duration: 160ms;
+  transition-timing-function: var(--ease-out);
+}
+
 [class*="icon-["] {
+  display: inline-block;
+  flex-shrink: 0;
   vertical-align: -0.125em;
 }
 
-/* Component classes live in the components layer so plain utilities can
-   still override them on the same element. */
 @layer components {
   .card {
-    @apply rounded-xl border border-edge/80 bg-surface shadow-lg shadow-black/20;
+    @apply rounded-xl border border-edge bg-surface shadow-sm;
   }
   .card-body {
-    @apply p-5;
+    @apply p-5 sm:p-6;
+  }
+  .card-title {
+    @apply flex items-center gap-2 text-sm font-semibold tracking-tight text-fg;
+  }
+  .muted {
+    @apply text-fg-muted;
+  }
+  .subtle {
+    @apply text-fg-subtle;
+  }
+  .eyebrow {
+    @apply text-xs font-semibold tracking-[0.12em] text-fg-subtle uppercase;
+  }
+  .page-title {
+    @apply text-2xl font-semibold tracking-[-0.025em] text-fg sm:text-3xl;
+  }
+  .mono {
+    @apply font-mono text-[0.92em];
   }
 
   .btn {
-    @apply inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-transparent px-3.5 py-2 text-sm font-medium transition-all duration-150 select-none focus-visible:ring-2 focus-visible:ring-indigo-400/60 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50;
+    @apply inline-flex min-h-9 cursor-pointer items-center justify-center gap-2 rounded-lg border border-transparent px-3.5 py-2 text-sm font-medium whitespace-nowrap select-none disabled:cursor-not-allowed disabled:opacity-50;
   }
   .btn-sm {
-    @apply px-2.5 py-1.5 text-xs;
+    @apply min-h-8 px-2.5 py-1.5 text-xs;
   }
   .btn-primary {
-    @apply bg-indigo-500 text-white shadow-sm shadow-indigo-950/50 hover:bg-indigo-400 active:bg-indigo-600;
+    @apply bg-accent text-on-accent shadow-sm hover:bg-accent-hover active:translate-y-px;
   }
   .btn-outline-secondary {
-    @apply border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500 hover:bg-zinc-800 hover:text-white;
+    @apply border-edge bg-surface text-fg-muted shadow-sm hover:border-edge-strong hover:bg-surface-raised hover:text-fg;
+  }
+  .btn-ghost {
+    @apply text-fg-muted hover:bg-surface-raised hover:text-fg;
+  }
+  .icon-btn {
+    @apply inline-flex size-9 cursor-pointer items-center justify-center rounded-lg border border-edge bg-surface text-fg-muted hover:border-edge-strong hover:text-fg;
   }
 
   .input {
-    @apply w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-200 placeholder-zinc-500 transition-colors duration-150 focus:border-indigo-400/60 focus:ring-2 focus:ring-indigo-400/30 focus:outline-none disabled:opacity-50;
+    @apply w-full rounded-lg border border-edge bg-surface-inset px-3 py-2 text-sm text-fg placeholder:text-fg-subtle hover:border-edge-strong focus:border-accent focus:shadow-glow focus:outline-none disabled:opacity-50;
   }
   .input-sm {
-    @apply px-2.5 py-1.5 text-xs;
+    @apply min-h-8 px-2.5 py-1.5 text-xs;
   }
-  /* Small selects/inputs inside filter bars size to their content. */
   .input-auto {
     @apply w-auto;
   }
-  /* A filter dimension with an active value stands out. */
   .input-active {
-    @apply border-indigo-400/60;
+    @apply border-accent bg-accent-soft/35 text-fg;
+  }
+  .input-error {
+    @apply border-danger focus:border-danger;
+  }
+  .field-label {
+    @apply mb-2 block text-sm font-medium text-fg-muted;
   }
 
+  .brand-mark {
+    @apply inline-flex size-9 shrink-0 items-center justify-center rounded-xl bg-accent text-on-accent shadow-sm;
+  }
   .nav-link {
-    @apply inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm text-zinc-400 transition-colors duration-150 hover:bg-zinc-800/70 hover:text-white;
+    @apply inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium text-fg-muted hover:bg-surface-raised hover:text-fg;
   }
   .nav-link.active {
-    @apply bg-zinc-800 text-white;
+    @apply bg-accent-soft text-fg;
   }
 
-  /* Status badges on the calls table and the call detail header. The
-     variant class is chosen by the shared statusClass helper. */
   .badge {
-    @apply inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs font-medium ring-1 ring-inset;
+    @apply inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium ring-1 ring-current/20 ring-inset;
   }
   .badge::before {
     content: "";
     @apply size-1.5 rounded-full bg-current;
   }
   .badge-ok {
-    @apply bg-emerald-400/10 text-emerald-300 ring-emerald-400/30;
+    @apply bg-success-soft text-success;
   }
   .badge-err {
-    @apply bg-red-400/10 text-red-300 ring-red-400/30;
+    @apply bg-danger-soft text-danger;
+  }
+  .badge-warn {
+    @apply bg-warning-soft text-warning;
+  }
+  .badge-info {
+    @apply bg-info-soft text-info;
   }
   .badge-muted {
-    @apply bg-zinc-400/10 text-zinc-400 ring-zinc-400/30;
+    @apply bg-surface-raised text-fg-muted;
   }
 
-  /* Tables (.tbl on <table>). The header sticks while the page scrolls,
-     sliding underneath the sticky top nav. */
+  .notice {
+    @apply flex items-start gap-2.5 rounded-lg border border-edge bg-surface-raised px-3.5 py-3 text-sm text-fg-muted;
+  }
+  .notice-info {
+    @apply border-info/25 bg-info-soft text-info;
+  }
+  .notice-warning {
+    @apply border-warning/25 bg-warning-soft text-warning;
+  }
+  .error-card {
+    @apply flex items-start gap-3 rounded-xl border border-danger/30 bg-danger-soft p-4 text-sm text-danger;
+  }
+
+  .tbl-scroll {
+    @apply max-h-[72vh] overflow-auto rounded-lg border border-edge;
+    scrollbar-gutter: stable;
+  }
   .tbl {
-    @apply w-full text-sm;
+    @apply w-full border-collapse text-sm;
   }
   .tbl thead th {
-    @apply sticky top-0 z-[1] border-b border-edge bg-surface px-4 py-2.5 text-left text-xs font-medium tracking-wider text-zinc-500 uppercase;
+    @apply sticky top-0 z-[1] border-b border-edge bg-surface-raised px-4 py-3 text-left text-xs font-semibold tracking-wide whitespace-nowrap text-fg-subtle;
   }
   .tbl tbody td,
   .tbl tbody th {
-    @apply border-b border-edge/60 px-4 py-2.5 align-middle;
+    @apply border-b border-edge/70 px-4 py-3 align-middle whitespace-nowrap;
   }
-  .tbl tbody tr:last-child td {
+  .tbl tbody tr:last-child > * {
     @apply border-b-0;
   }
-  .tbl-hover tbody tr {
-    @apply transition-colors duration-150;
+  .tbl tbody tr:nth-child(even) {
+    background: color-mix(in srgb, var(--surface-raised) 45%, transparent);
   }
-  .tbl-hover tbody tr:hover {
-    @apply bg-zinc-800/40;
+  .tbl-hover tbody tr {
+    @apply transition-colors hover:bg-accent-soft/45;
+  }
+  .tbl tbody tr.row-selected {
+    @apply bg-accent-soft/65;
+  }
+  .tbl tbody tr[tabindex]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 
-  /* Pagination buttons. */
   .page-btn {
-    @apply inline-flex h-8 min-w-8 items-center justify-center rounded-lg border border-edge bg-surface px-2 text-sm text-zinc-300 transition-colors duration-150 hover:border-zinc-500 hover:text-white;
-  }
-  .page-btn-active {
-    @apply border-indigo-500/60 bg-indigo-500/15 text-indigo-200;
+    @apply inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-edge bg-surface px-3 text-sm font-medium text-fg-muted shadow-sm hover:border-edge-strong hover:bg-surface-raised hover:text-fg;
   }
   .page-btn-disabled {
     @apply pointer-events-none opacity-40;
   }
 
-  /* Token proportion bar (TokenBar). The bar length represents the full
-     input token total; the fill is the cached share, colored like the usage
-     chart. */
   .inbar {
-    @apply mt-1 h-1 w-16 overflow-hidden rounded-sm bg-sky-400/40;
+    @apply mt-1.5 flex h-1.5 w-20 overflow-hidden rounded-full bg-info-soft;
   }
   .inbar i {
-    @apply block h-full;
-    background: var(--color-amber-300);
+    @apply block h-full bg-warning;
+  }
+  .tokenbar {
+    @apply flex h-2 w-full min-w-32 overflow-hidden rounded-full bg-surface-inset;
+  }
+  .tokenbar-cache {
+    @apply h-full bg-warning;
+  }
+  .tokenbar-input {
+    @apply h-full bg-info;
+  }
+  .tokenbar-output {
+    @apply h-full bg-success;
   }
   .sub {
-    @apply mt-0.5 text-xs text-zinc-500;
+    @apply mt-1 text-xs text-fg-subtle;
   }
-  /* Right-aligned table cells keep their bar flush right. */
-  td.text-right .inbar {
-    @apply ms-auto;
-  }
-
-  /* Small muted direction glyph next to token counts. */
   .dir {
-    @apply px-0.5 text-xs text-zinc-500;
+    @apply px-1 text-xs text-fg-subtle;
   }
 
-  /* Stat-card icon chip on the usage page; the hue comes from inline
-     utility classes on the same element. */
   .stat-icon {
-    @apply flex size-10 shrink-0 items-center justify-center rounded-lg text-lg;
+    @apply flex size-10 shrink-0 items-center justify-center rounded-lg;
+  }
+  .kpi-value {
+    @apply mt-2 text-2xl font-semibold tracking-[-0.03em] text-fg;
+    font-variant-numeric: tabular-nums;
   }
 
-  /* Centered empty state: icon plus muted text (calls table, charts). */
   .empty {
-    @apply flex flex-col items-center gap-2 py-10 text-center text-sm text-zinc-500;
+    @apply flex flex-col items-center gap-3 px-5 py-12 text-center text-sm text-fg-muted;
+  }
+  .empty-icon {
+    @apply flex size-12 items-center justify-center rounded-2xl bg-surface-raised text-xl text-fg-subtle ring-1 ring-edge ring-inset;
   }
 
-  /* JSON / transcript blocks on the call detail page. Bounded height so a
-     long SSE transcript does not push the rest of the page down. */
+  .skeleton {
+    @apply relative overflow-hidden rounded-md bg-surface-raised;
+  }
+  .skeleton::after {
+    content: "";
+    @apply absolute inset-0 -translate-x-full;
+    background: linear-gradient(90deg, transparent, var(--edge), transparent);
+    animation: shimmer 1.5s infinite;
+  }
+
   .codebox {
-    @apply max-h-96 overflow-auto rounded-lg border border-edge bg-zinc-950 p-3 font-mono text-xs break-words whitespace-pre-wrap text-zinc-300;
+    @apply m-0 max-h-[32rem] overflow-auto rounded-lg border border-edge bg-surface-inset p-4 pr-16 font-mono text-xs leading-6 break-words whitespace-pre-wrap text-fg-muted;
   }
-
-  /* Copy affordances provided by CopyButton. .copybtn floats over a block
-     (wrap it and the block in a relative group/code container); .copy-inline
-     sits next to inline code. */
+  .json-key {
+    @apply text-info;
+  }
+  .json-string {
+    @apply text-success;
+  }
+  .json-number {
+    @apply text-warning;
+  }
+  .json-boolean {
+    @apply text-violet;
+  }
+  .json-null {
+    @apply text-fg-subtle italic;
+  }
   .copybtn {
-    @apply absolute top-2 right-2 inline-flex cursor-pointer items-center gap-1 rounded-md border border-edge bg-zinc-900/90 px-1.5 py-1 text-xs text-zinc-400 opacity-0 transition-opacity duration-150 group-hover/code:opacity-100 hover:text-white focus-visible:opacity-100 focus-visible:outline-none;
+    @apply absolute top-2.5 right-2.5 inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-edge bg-surface px-2 py-1.5 text-xs font-medium text-fg-muted opacity-100 shadow-sm hover:text-fg focus-visible:opacity-100;
   }
   .copy-inline {
-    @apply cursor-pointer align-[-0.125em] text-zinc-500 transition-colors duration-150 hover:text-zinc-200;
+    @apply inline-flex cursor-pointer items-center gap-1 rounded-md p-1 align-[-0.125em] text-fg-subtle hover:bg-surface-raised hover:text-fg;
+  }
+
+  .attachment {
+    @apply overflow-hidden rounded-xl border border-edge bg-surface-raised;
+  }
+  .attachment-preview {
+    @apply flex aspect-video w-full cursor-zoom-in items-center justify-center overflow-hidden bg-surface-inset;
+  }
+  .lightbox {
+    @apply fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-10;
+    background: rgb(0 0 0 / 0.82);
+  }
+
+  .filter-chip {
+    @apply inline-flex items-center gap-1 rounded-full bg-accent-soft px-2 py-0.5 text-xs text-fg;
   }
 }
 
-/* Tabular numerals for token counts and timestamps. */
 .tnum {
   font-variant-numeric: tabular-nums;
+}
+
+@keyframes shimmer {
+  100% { transform: translateX(100%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
 }

@@ -19,7 +19,7 @@ export function statusClass(status: number): string {
 
 export function callErrorClass(status: number, error: string): string {
   if (!error) return "";
-  return error === "canceled" && status >= 200 && status < 300 ? "text-zinc-500" : "text-red-400";
+  return error === "canceled" && status >= 200 && status < 300 ? "text-fg-subtle" : "text-danger";
 }
 
 export function browserTimeZone(): string {

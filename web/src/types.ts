@@ -40,6 +40,7 @@ export interface UsageTotals {
   output: number;
   cache: number;
   uncached: number;
+  first_token: number;
 }
 
 export interface UsageChart {

@@ -4,6 +4,8 @@ import { render } from "preact";
 import { act } from "preact/test-utils";
 import { DetailPage } from "../pages/DetailPage";
 import { CallFiles } from "./CallFiles";
+import { CopyButton } from "./CopyButton";
+import { JsonView } from "./JsonView";
 import { fetchDetailBody } from "../lib/detail";
 import { pageData, jsonResponse, testCall, testDetail } from "../test/fixtures";
 
@@ -150,7 +152,9 @@ describe("detail direct object-storage bodies", () => {
       render(<DetailPage initial={pageData("detail")} />, container);
     });
     expect(container.querySelector("header")).not.toBeNull();
-    expect(container.querySelector("[role='alert']")?.textContent).toContain("detail data is missing");
+    expect(container.querySelector(".error-card[role='alert']")?.textContent).toContain("detail data is missing");
+    expect(container.querySelector(".error-card a.btn")?.getAttribute("href")).toBe("/calls");
+    expect(container.querySelector(".error-card a")?.textContent).toContain("Back to Calls");
   });
 
   test("proxied admin bodies redirect on expired sessions but direct S3 responses do not", async () => {
@@ -215,7 +219,10 @@ describe("detail direct object-storage bodies", () => {
       for (let i = 0; i < 10; i++) await tick();
     });
     expect(container.querySelector("section[aria-label='Response JSON']")?.textContent).toContain('"response": "ready"');
-    expect(container.querySelector("section[aria-label='Request JSON']")?.textContent).toContain("Loading request");
+    const pending = container.querySelector("section[aria-label='Request JSON']");
+    expect(pending?.textContent).toContain("Loading request");
+    expect(pending?.querySelector("[role='status']")).not.toBeNull();
+    expect(pending?.querySelectorAll(".skeleton").length).toBeGreaterThan(0);
     await act(async () => {
       releaseRequest(new Response('{"request":"ready"}', { status: 200 }));
       await tick();
@@ -236,13 +243,214 @@ describe("detail direct object-storage bodies", () => {
       render(<CallFiles files={[
         { sha256: sha, name: "image.png", mime_type: "image/png", size: 1000000, kind: "image", url: "https://public.example.com/files/image.png" },
         { sha256: "b".repeat(64), name: "large.bin", mime_type: "application/octet-stream", size: 2000000, kind: "file", url: "https://public.example.com/files/large.bin" },
+        { sha256: "c".repeat(64), name: "clip.mp4", mime_type: "video/mp4", size: 3000000, kind: "video", url: "https://public.example.com/files/clip.mp4" },
+        { sha256: "d".repeat(64), name: "voice.mp3", mime_type: "audio/mpeg", size: 4000000, kind: "audio", url: "https://public.example.com/files/voice.mp3" },
       ]} />, container);
       expect(container.querySelector("img")?.getAttribute("src")).toBe("https://public.example.com/files/image.png");
-      expect(container.querySelector("a[download]")?.getAttribute("href")).toBe("https://public.example.com/files/large.bin");
+      expect(container.querySelector("video")?.getAttribute("src")).toBe("https://public.example.com/files/clip.mp4");
+      expect(container.querySelector("audio")?.getAttribute("src")).toBe("https://public.example.com/files/voice.mp3");
+      expect(container.querySelector("a[download][href='https://public.example.com/files/large.bin']")).not.toBeNull();
+      expect(container.querySelector("a[download][href='https://public.example.com/files/image.png']")).not.toBeNull();
+      expect(container.querySelector(".attachment-preview")).not.toBeNull();
+      expect(container.querySelector(".card .card-body .card-title")).not.toBeNull();
+      expect(container.querySelectorAll("a.btn[download]")).toHaveLength(4);
+      expect(container.textContent).toContain("image.png");
+      expect(container.textContent).toContain("image/png · 976.6 KiB");
+      expect(container.textContent).toContain("large.bin");
+      expect(container.textContent).toContain("1.9 MiB");
       expect(fetchMock).toHaveBeenCalledTimes(0);
       render(null, container);
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+describe("detail interaction and information architecture", () => {
+  const image = { sha256: "a".repeat(64), name: "image.png", mime_type: "image/png", size: 1000000, kind: "image" as const, url: "https://public.example.com/files/image.png" };
+
+  test("copy success shows check and copied text and announces it through aria-live", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = mock(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    try {
+      await act(async () => render(<CopyButton text="copy me" />, container));
+      const button = container.querySelector<HTMLButtonElement>("button.copybtn")!;
+      await act(async () => {
+        button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+        await tick();
+      });
+      expect(writeText).toHaveBeenCalledWith("copy me");
+      expect(button.textContent).toContain("copied");
+      expect(button.querySelector("span")?.getAttribute("class")).toContain("check");
+      expect(container.querySelector("[role='status'][aria-live='polite']")?.textContent).toBe("Copied to clipboard.");
+    } finally {
+      await act(async () => render(null, container));
+      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+    }
+  });
+
+  test("copy failure has understandable visible and aria-live feedback without internal errors", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = mock(async (_text: string) => { throw new Error("internal permission diagnostic"); });
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    try {
+      await act(async () => render(<CopyButton text="copy me" />, container));
+      const button = container.querySelector<HTMLButtonElement>("button.copybtn")!;
+      await act(async () => {
+        button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+        await tick();
+      });
+      expect(button.textContent).toContain("copy failed");
+      const live = container.querySelector("[role='status'][aria-live='polite']");
+      expect(live?.textContent).toContain("Copy failed");
+      expect(live?.textContent).toContain("copy it manually");
+      expect(container.textContent).not.toContain("internal permission diagnostic");
+    } finally {
+      await act(async () => render(null, container));
+      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+    }
+  });
+
+  test("JsonView highlights tokens, folds native details, and renders strings without HTML injection", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    await act(async () => render(<JsonView text={'{"message":"<img src=x onerror=alert(1)>","count":2,"ok":true,"nothing":null}'} />, container));
+    expect(container.querySelector(".codebox")).not.toBeNull();
+    expect(container.querySelector(".json-key")?.textContent).toBe('"message"');
+    expect(container.querySelector(".json-string")?.textContent).toContain("<img src=x onerror=alert(1)>");
+    expect(container.querySelector(".json-number")?.textContent).toBe("2");
+    expect(container.querySelector(".json-boolean")?.textContent).toBe("true");
+    expect(container.querySelector(".json-null")?.textContent).toBe("null");
+    expect(container.querySelector("img")).toBeNull();
+    const details = container.querySelector<HTMLDetailsElement>("details.json-node")!;
+    expect(details.open).toBe(true);
+    const summary = details.querySelector("summary")!;
+    await act(async () => summary.click());
+    expect(details.open).toBe(false);
+    await act(async () => summary.click());
+    expect(details.open).toBe(true);
+    await act(async () => render(null, container));
+  });
+
+  test("large JSON falls back to bounded text instead of creating an unbounded component tree", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const raw = JSON.stringify({ items: Array.from({ length: 2000 }, (_, index) => ({ index, value: `payload-${index}` })) });
+    await act(async () => render(<JsonView text={raw} />, container));
+    expect(container.querySelector("details.json-node")).toBeNull();
+    expect(container.querySelector(".codebox")?.textContent).toContain("payload-1999");
+    expect(container.querySelectorAll(".json-key")).toHaveLength(0);
+    expect(container.querySelector("button.copybtn")).not.toBeNull();
+    await act(async () => render(null, container));
+  });
+
+  test("orders overview, request, response, then attachments and preserves the filtered cursor back URL", async () => {
+    const backURL = "/calls?before=01J4ZQ7K6N4W8F3R2T5Y8M9P0A&model=fast&range=7d";
+    const detail = { ...testDetail, back_url: backURL, request_url: "", response_url: "", files: [image] };
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    await act(async () => render(<DetailPage initial={{ ...pageData("detail"), detail }} />, container));
+    expect(container.querySelector("nav[aria-label='Breadcrumb'] a.btn")?.getAttribute("href")).toBe(backURL);
+    const main = container.querySelector("main")!;
+    const labels = Array.from(main.children).filter((child) => child.tagName === "SECTION").map((section) => section.getAttribute("aria-label"));
+    expect(labels).toEqual(["Call overview", "Request JSON", "Response JSON", "Attachments"]);
+    expect(container.querySelector("section[aria-label='Call overview'].card .card-body")).not.toBeNull();
+    expect(container.querySelector("section[aria-label='Call overview'] .page-title")?.textContent).toContain(testCall.id);
+    expect(container.querySelector("section[aria-label='Request JSON'] .codebox")).toBeNull();
+    expect(container.querySelector("section[aria-label='Response JSON'] .empty")).not.toBeNull();
+    await act(async () => render(null, container));
+  });
+
+  test("overview exposes error, canceled, and no response states", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const cases = [
+      { error: "upstream exploded", http_status: 500, label: "error", className: "badge-err" },
+      { error: "canceled", http_status: 200, label: "canceled", className: "badge-warn" },
+      { error: "", http_status: 0, label: "no response", className: "badge-muted" },
+    ];
+    for (const item of cases) {
+      const detail = { ...testDetail, request_url: "", response_url: "", call: { ...testCall, error: item.error, http_status: item.http_status } };
+      await act(async () => render(<DetailPage initial={{ ...pageData("detail"), detail }} />, container));
+      const badge = container.querySelector("section[aria-label='Call overview'] .badge");
+      expect(badge?.textContent).toBe(item.label);
+      expect(badge?.getAttribute("class")).toContain(item.className);
+    }
+    await act(async () => render(null, container));
+  });
+
+  test("body failures use an error card and missing bodies use an empty state", async () => {
+    const detail = { ...testDetail, response_url: "" };
+    const fetchMock = mock(async () => new Response("unavailable", { status: 500 }));
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    await act(async () => {
+      render(<DetailPage initial={{ ...pageData("detail"), detail }} fetchImpl={fetchMock as unknown as typeof fetch} />, container);
+    });
+    await act(async () => {
+      for (let i = 0; i < 10; i++) await tick();
+    });
+    const request = container.querySelector("section[aria-label='Request JSON']");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(request?.textContent).toContain("HTTP 500");
+    expect(request?.querySelector(".error-card[role='alert']")).not.toBeNull();
+    expect(container.querySelector("section[aria-label='Response JSON'] .empty")?.textContent).toContain("No response body");
+    await act(async () => render(null, container));
+  });
+
+  test("lightbox opens a direct image, closes on Escape or backdrop, restores focus, and never fetches", async () => {
+    const fetchMock = mock(async () => new Response("unexpected"));
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    try {
+      await act(async () => render(<CallFiles files={[image]} />, container));
+      const thumbnail = container.querySelector<HTMLButtonElement>("button.attachment-preview")!;
+      thumbnail.focus();
+      await act(async () => thumbnail.click());
+      let dialog = container.querySelector<HTMLElement>("[role='dialog']");
+      expect(dialog?.getAttribute("aria-modal")).toBe("true");
+      expect(dialog?.querySelector("img")?.getAttribute("src")).toBe(image.url);
+      expect(document.activeElement).toBe(container.querySelector("button[aria-label='Close image preview']"));
+      await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      expect(container.querySelector("[role='dialog']")).toBeNull();
+      expect(document.activeElement).toBe(thumbnail);
+
+      await act(async () => thumbnail.click());
+      dialog = container.querySelector<HTMLElement>("[role='dialog']");
+      await act(async () => { dialog!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+      expect(container.querySelector("[role='dialog']")).toBeNull();
+      expect(document.activeElement).toBe(thumbnail);
+      expect(fetchMock).toHaveBeenCalledTimes(0);
+    } finally {
+      await act(async () => render(null, container));
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("lightbox traps basic Tab navigation and its close button restores the thumbnail focus", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    await act(async () => render(<CallFiles files={[image]} />, container));
+    const thumbnail = container.querySelector<HTMLButtonElement>("button.attachment-preview")!;
+    await act(async () => thumbnail.click());
+    const dialog = container.querySelector<HTMLElement>("[role='dialog']")!;
+    const close = container.querySelector<HTMLButtonElement>("button[aria-label='Close image preview']")!;
+    const download = dialog.querySelector<HTMLAnchorElement>("a[download]")!;
+    download.focus();
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true })); });
+    expect(document.activeElement).toBe(close);
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, shiftKey: true })); });
+    expect(document.activeElement).toBe(download);
+    await act(async () => close.click());
+    expect(container.querySelector("[role='dialog']")).toBeNull();
+    expect(document.activeElement).toBe(thumbnail);
+    await act(async () => render(null, container));
   });
 });

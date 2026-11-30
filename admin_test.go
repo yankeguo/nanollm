@@ -636,6 +636,56 @@ func TestUsageMetricSQLContract(t *testing.T) {
 	// Only TTFT requires output tokens; speed is already 0 without them.
 	require.Contains(t, usageTTFTAvgSQL, "output_tokens > 0")
 	require.NotContains(t, usageSpeedAvgSQL, "output_tokens")
+
+	// Totals reuse the exact sample predicate but aggregate the whole filtered
+	// window directly, without averaging per-bucket averages.
+	require.Contains(t, usageTotalsSQL, "FROM llm_call_index")
+	require.Contains(t, usageTotalsSQL, usageTTFTAvgSQL)
+	require.Contains(t, usageTotalsSQL, "AS first_token")
+	require.NotContains(t, usageTotalsSQL, "GROUP BY")
+	require.NotContains(t, usageTotalsSQL, "DATE_FORMAT")
+}
+
+func TestQueryUsageTotalsWeightedAcrossBuckets(t *testing.T) {
+	db := openCallLoggerTestDB(t)
+	base := time.Date(2026, 8, 20, 0, 0, 0, 0, time.UTC)
+	rows := []LLMCallIndex{
+		// One measurable sample in the first day.
+		{CreatedAt: base.Add(time.Hour), Model: "m", Provider: "p", APIKeyName: "k", ResponseMode: responseModeSSE, FirstTokenMs: 100, OutputTokens: 1, HTTPStatus: 200},
+		// Two measurable samples in the second day. A per-bucket unweighted mean
+		// would be (100 + (300+900)/2) / 2 = 350, not the required 1300/3.
+		{CreatedAt: base.Add(25 * time.Hour), Model: "m", Provider: "p", APIKeyName: "k", ResponseMode: responseModeSSE, FirstTokenMs: 300, OutputTokens: 2, HTTPStatus: 200},
+		{CreatedAt: base.Add(26 * time.Hour), Model: "m", Provider: "p", APIKeyName: "k", ResponseMode: responseModeNDJSON, FirstTokenMs: 900, OutputTokens: 3, HTTPStatus: 200},
+		// Unmeasurable rows still contribute to calls/token totals, never TTFT.
+		{CreatedAt: base.Add(2 * time.Hour), Model: "m", Provider: "p", APIKeyName: "k", ResponseMode: responseModeSSE, FirstTokenMs: 0, OutputTokens: 5, HTTPStatus: 200},
+		{CreatedAt: base.Add(3 * time.Hour), Model: "m", Provider: "p", APIKeyName: "k", ResponseMode: responseModeSSE, FirstTokenMs: 5000, OutputTokens: 0, HTTPStatus: 200},
+		{CreatedAt: base.Add(4 * time.Hour), Model: "m", Provider: "p", APIKeyName: "k", ResponseMode: responseModeJSON, FirstTokenMs: 7000, OutputTokens: 1, HTTPStatus: 200},
+		{CreatedAt: base.Add(-time.Hour), Model: "m", Provider: "p", APIKeyName: "k", ResponseMode: responseModeSSE, FirstTokenMs: 11000, OutputTokens: 8, HTTPStatus: 200},
+	}
+	for i := range rows {
+		rows[i].ID = testAdminCallULID(i)
+	}
+	require.NoError(t, db.Create(&rows).Error)
+
+	f := adminFilter{
+		Bounded:  true,
+		From:     base,
+		To:       base.Add(48 * time.Hour),
+		Model:    "m",
+		Provider: "p",
+		APIKey:   "k",
+		Outcome:  "ok",
+	}
+	totals, err := queryUsageTotals(db, f)
+	require.NoError(t, err)
+	require.Equal(t, int64(6), totals.Calls)
+	require.Equal(t, int64(12), totals.Output)
+	require.InDelta(t, 1300.0/3, totals.FirstToken, 0.001)
+	require.NotEqual(t, 350.0, totals.FirstToken)
+
+	empty, err := queryUsageTotals(db, adminFilter{Bounded: true, From: base.Add(72 * time.Hour), To: base.Add(96 * time.Hour)})
+	require.NoError(t, err)
+	require.Zero(t, empty)
 }
 
 func TestFillUsageBuckets(t *testing.T) {

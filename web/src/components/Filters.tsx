@@ -61,6 +61,8 @@ export function filterURL(filter: FilterData, patch: Partial<FilterData> = {}): 
   return filter.action + (query ? `?${query}` : "");
 }
 
+type Dimension = "model" | "provider" | "api_key" | "outcome";
+
 function DimensionSelect({
   label,
   name,
@@ -69,31 +71,31 @@ function DimensionSelect({
   onChange,
 }: {
   label: string;
-  name: "model" | "provider" | "api_key" | "outcome";
+  name: Dimension;
   value: string;
   options: string[];
-  onChange: (name: "model" | "provider" | "api_key" | "outcome", value: string) => void;
+  onChange: (name: Dimension, value: string) => void;
 }) {
   const all = useMemo(() => Array.from(new Set([...(value ? [value] : []), ...options])), [options, value]);
   return (
-    <label class="flex items-center gap-2 text-sm text-zinc-400">
+    <label class="flex min-w-36 flex-1 flex-col gap-1.5 text-xs font-medium text-fg-subtle">
       {label}
       <select
         name={name}
         aria-label={`${label} filter`}
-        class={`input input-sm input-auto${value ? " input-active" : ""}`}
+        class={`input input-sm${value ? " input-active" : ""}`}
         value={value}
         onChange={(event) => onChange(name, event.currentTarget.value)}
       >
-        <option value="">Any</option>
+        <option value="">Any {label.toLowerCase()}</option>
         {name === "outcome"
           ? [
-              ["ok", "ok"],
-              ["error", "error"],
-              ["canceled", "canceled"],
-              ["no_response", "no response"],
-            ].map(([option, text]) => <option value={option}>{text}</option>)
-          : all.map((option) => <option value={option}>{option}</option>)}
+              ["ok", "Success"],
+              ["error", "Error"],
+              ["canceled", "Canceled"],
+              ["no_response", "No response"],
+            ].map(([option, text]) => <option key={option} value={option}>{text}</option>)
+          : all.map((option) => <option key={option} value={option}>{option}</option>)}
       </select>
     </label>
   );
@@ -103,6 +105,7 @@ export function Filters({ filter, onNavigate }: { filter: FilterData; onNavigate
   const initialZone = filter.tz_explicit ? filter.tz : browserTimeZone();
   const [range, setRange] = useState(filter.range);
   const [zone, setZone] = useState(initialZone || "UTC");
+  const [rangeError, setRangeError] = useState("");
   const zoned = (rfc: string, fallback: string) => {
     if (!rfc) return fallback;
     const date = new Date(rfc);
@@ -115,13 +118,14 @@ export function Filters({ filter, onNavigate }: { filter: FilterData; onNavigate
     try {
       supported = (Intl as unknown as { supportedValuesOf?: (kind: "timeZone") => string[] }).supportedValuesOf?.("timeZone") || [];
     } catch {
-      // The current and UTC options are sufficient on older engines.
+      // UTC and the current zone remain available on older engines.
     }
     return Array.from(new Set(["UTC", initialZone, ...supported])).filter(Boolean);
   }, [initialZone]);
 
   const changeRange = (next: string) => {
     setRange(next);
+    setRangeError("");
     if (next !== "custom") onNavigate(filterURL(filter, { range: next }));
   };
   const changeZone = (next: string) => {
@@ -139,52 +143,60 @@ export function Filters({ filter, onNavigate }: { filter: FilterData; onNavigate
     event.preventDefault();
     const fromDate = instantFromWall(from, zone);
     const toDate = instantFromWall(to, zone);
-    if (!fromDate || !toDate || Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime())) return;
-    onNavigate(
-      filterURL(filter, {
-        range: "custom",
-        from_rfc: fromDate.toISOString(),
-        to_rfc: toDate.toISOString(),
-        tz: zone,
-        tz_explicit: true,
-      }),
-    );
+    if (!fromDate || !toDate || Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime())) {
+      setRangeError("Enter a valid start and end time.");
+      return;
+    }
+    if (fromDate >= toDate) {
+      setRangeError("The end time must be later than the start time.");
+      return;
+    }
+    setRangeError("");
+    onNavigate(filterURL(filter, {
+      range: "custom",
+      from_rfc: fromDate.toISOString(),
+      to_rfc: toDate.toISOString(),
+      tz: zone,
+      tz_explicit: true,
+    }));
   };
-  const dimension = (name: "model" | "provider" | "api_key" | "outcome", value: string) => {
-    onNavigate(filterURL(filter, { [name]: value }));
-  };
+  const dimension = (name: Dimension, value: string) => onNavigate(filterURL(filter, { [name]: value }));
+  const defaultRange = filter.action === "/calls" ? "30d" : "7d";
+  const activeCount = [filter.model, filter.provider, filter.api_key, filter.outcome].filter(Boolean).length + (filter.range !== defaultRange ? 1 : 0);
 
   return (
-    <>
-      <div class="card mb-4 px-4 py-3">
+    <section class="card mb-6 overflow-hidden" aria-label="Dashboard filters">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-edge bg-surface-raised px-4 py-3">
         <form class="rangefilter flex flex-wrap items-center gap-2" onSubmit={applyCustom}>
-          <span class="icon-[lucide--calendar] text-zinc-500" />
+          <span class="mr-1 inline-flex items-center gap-2 text-xs font-semibold text-fg-muted"><span class="icon-[lucide--calendar-range] text-fg-subtle" /> Window</span>
           <select name="range" aria-label="Time range" class="input input-sm input-auto" value={range} onChange={(e) => changeRange(e.currentTarget.value)}>
-            {filter.range_options.map((option) => <option value={option}>{option}</option>)}
+            {filter.range_options.map((option) => <option key={option} value={option}>{option}</option>)}
           </select>
           {range === "custom" && (
             <span class="custombits flex flex-wrap items-center gap-2">
-              <input type="datetime-local" aria-label="From" class="input input-sm w-48" value={from} onInput={(e) => setFrom(e.currentTarget.value)} required />
-              <input type="datetime-local" aria-label="To" class="input input-sm w-48" value={to} onInput={(e) => setTo(e.currentTarget.value)} required />
+              <input type="datetime-local" aria-label="From" aria-describedby={rangeError ? "custom-range-error" : undefined} class="input input-sm w-48" value={from} onInput={(e) => setFrom(e.currentTarget.value)} required />
+              <span class="text-fg-subtle" aria-hidden="true">→</span>
+              <input type="datetime-local" aria-label="To" aria-describedby={rangeError ? "custom-range-error" : undefined} class="input input-sm w-48" value={to} onInput={(e) => setTo(e.currentTarget.value)} required />
               <select name="tz" aria-label="Timezone" class="input input-sm input-auto" value={zone} onChange={(e) => changeZone(e.currentTarget.value)}>
-                {zones.map((item) => <option value={item}>{item}</option>)}
+                {zones.map((item) => <option key={item} value={item}>{item}</option>)}
               </select>
               <button type="submit" class="btn btn-sm btn-primary" title="Apply range"><span class="icon-[lucide--check]" /> Apply</button>
             </span>
           )}
         </form>
-      </div>
-      <div class="card mb-6">
-        <div class="flex flex-wrap items-center gap-x-6 gap-y-2 px-4 py-3">
-          <form class="dim-filter flex flex-wrap items-center gap-x-5 gap-y-2" onSubmit={(e) => e.preventDefault()}>
-            <span class="text-xs font-semibold tracking-wider text-zinc-500 uppercase"><span class="icon-[lucide--filter]" /> Filter</span>
-            <DimensionSelect label="Model" name="model" value={filter.model} options={filter.model_options} onChange={dimension} />
-            <DimensionSelect label="Provider" name="provider" value={filter.provider} options={filter.provider_options} onChange={dimension} />
-            <DimensionSelect label="API key" name="api_key" value={filter.api_key} options={filter.key_options} onChange={dimension} />
-            <DimensionSelect label="Outcome" name="outcome" value={filter.outcome} options={[]} onChange={dimension} />
-          </form>
+        <div class="flex items-center gap-2">
+          {activeCount > 0 && <span class="filter-chip">{activeCount} active</span>}
+          {activeCount > 0 && <button type="button" class="btn btn-sm btn-ghost" onClick={() => onNavigate(filter.action)}><span class="icon-[lucide--rotate-ccw]" /> Reset</button>}
         </div>
       </div>
-    </>
+      {rangeError && <p id="custom-range-error" class="border-b border-edge bg-danger-soft px-4 py-2 text-sm text-danger" role="alert">{rangeError}</p>}
+      <form class="dim-filter flex flex-wrap items-end gap-3 px-4 py-4" onSubmit={(e) => e.preventDefault()}>
+        <span class="mb-2 mr-1 inline-flex items-center gap-2 text-xs font-semibold text-fg-muted"><span class="icon-[lucide--sliders-horizontal] text-fg-subtle" /> Dimensions</span>
+        <DimensionSelect label="Model" name="model" value={filter.model} options={filter.model_options} onChange={dimension} />
+        <DimensionSelect label="Provider" name="provider" value={filter.provider} options={filter.provider_options} onChange={dimension} />
+        <DimensionSelect label="API key" name="api_key" value={filter.api_key} options={filter.key_options} onChange={dimension} />
+        <DimensionSelect label="Outcome" name="outcome" value={filter.outcome} options={[]} onChange={dimension} />
+      </form>
+    </section>
   );
 }

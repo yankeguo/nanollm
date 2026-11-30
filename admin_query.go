@@ -116,6 +116,14 @@ const (
        COALESCE(` + usageSpeedAvgSQL + `, 0) AS output_speed
 FROM llm_call_index
 WHERE 1=1`
+	usageTotalsSQL = `SELECT COUNT(*) AS calls,
+       COALESCE(SUM(input_tokens), 0) AS input,
+       COALESCE(SUM(output_tokens), 0) AS output,
+       COALESCE(SUM(cache_tokens), 0) AS cache,
+       COALESCE(SUM(uncached_tokens), 0) AS uncached,
+       COALESCE(` + usageTTFTAvgSQL + `, 0) AS first_token
+FROM llm_call_index
+WHERE 1=1`
 )
 
 func queryUsageSeries(db *gorm.DB, f adminFilter) ([]usageBucket, error) {
@@ -129,6 +137,13 @@ ORDER BY bucket`, args...).Scan(&rows).Error
 		return nil, err
 	}
 	return rows, nil
+}
+
+func queryUsageTotals(db *gorm.DB, f adminFilter) (usageTotals, error) {
+	extra, args := adminFilterSQL(f, "")
+	var totals usageTotals
+	err := db.Raw(usageTotalsSQL+extra, args...).Scan(&totals).Error
+	return totals, err
 }
 
 func queryFilterOptions(db *gorm.DB, f adminFilter) (filterOptions, error) {

@@ -20,11 +20,12 @@ const adminPageSize = 50
 const adminLoginFailDelay = time.Second
 
 type usageTotals struct {
-	Calls    int64 `json:"calls"`
-	Input    int64 `json:"input"`
-	Output   int64 `json:"output"`
-	Cache    int64 `json:"cache"`
-	Uncached int64 `json:"uncached"`
+	Calls      int64   `json:"calls"`
+	Input      int64   `json:"input"`
+	Output     int64   `json:"output"`
+	Cache      int64   `json:"cache"`
+	Uncached   int64   `json:"uncached"`
+	FirstToken float64 `json:"first_token"`
 }
 
 type usageChart struct {
@@ -103,13 +104,18 @@ func (s *Server) handleAdminUsage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "query failed", http.StatusInternalServerError)
 		return
 	}
+	totals, err := queryUsageTotals(s.DB, f)
+	if err != nil {
+		log.Println("admin usage totals:", err)
+		http.Error(w, "query failed", http.StatusInternalServerError)
+		return
+	}
 	opts, err := queryFilterOptions(s.DB, f)
 	if err != nil {
 		log.Println("admin usage options:", err)
 		http.Error(w, "query failed", http.StatusInternalServerError)
 		return
 	}
-	totals := usageTotals{}
 	chartSeries := series
 	if f.Bounded {
 		chartSeries = fillUsageBuckets(f.window(), series)
@@ -133,11 +139,6 @@ func (s *Server) handleAdminUsage(w http.ResponseWriter, r *http.Request) {
 		chart.Uncached = append(chart.Uncached, b.Uncached)
 		chart.FirstToken = append(chart.FirstToken, math.Round(b.FirstTokenMs*10)/10)
 		chart.OutputSpeed = append(chart.OutputSpeed, math.Round(b.OutputSpeed*10)/10)
-		totals.Calls += b.Calls
-		totals.Input += b.Input
-		totals.Output += b.Output
-		totals.Cache += b.Cache
-		totals.Uncached += b.Uncached
 	}
 	filter := makeAdminFilterData(f, "usage", opts)
 	page := newAdminPageData("usage", "nanollm admin — usage", "usage", f)

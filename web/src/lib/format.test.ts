@@ -69,11 +69,11 @@ describe("statusClass", () => {
 describe("callErrorClass", () => {
   const cases = [
     { name: "no error", status: 200, error: "", want: "" },
-    { name: "canceled after 2xx", status: 200, error: "canceled", want: "text-zinc-500" },
-    { name: "canceled after last 2xx", status: 299, error: "canceled", want: "text-zinc-500" },
-    { name: "canceled without response", status: 0, error: "canceled", want: "text-red-400" },
-    { name: "canceled after non-2xx", status: 300, error: "canceled", want: "text-red-400" },
-    { name: "upstream error after 2xx", status: 200, error: "upstream status 502", want: "text-red-400" },
+    { name: "canceled after 2xx", status: 200, error: "canceled", want: "text-fg-subtle" },
+    { name: "canceled after last 2xx", status: 299, error: "canceled", want: "text-fg-subtle" },
+    { name: "canceled without response", status: 0, error: "canceled", want: "text-danger" },
+    { name: "canceled after non-2xx", status: 300, error: "canceled", want: "text-danger" },
+    { name: "upstream error after 2xx", status: 200, error: "upstream status 502", want: "text-danger" },
   ];
 
   for (const { name, status, error, want } of cases) {

@@ -45,7 +45,7 @@ func TestAdminUsageJSONContract(t *testing.T) {
 	filter := makeAdminFilterData(f, "usage", filterOptions{})
 	page := newAdminPageData("usage", "nanollm admin — usage", "usage", f)
 	page.Filter = &filter
-	page.Totals = &usageTotals{Calls: 3, Input: 4, Output: 5}
+	page.Totals = &usageTotals{Calls: 3, Input: 4, Output: 5, FirstToken: 123.5}
 	page.Chart = &usageChart{Labels: []string{}, Calls: []int64{}, Input: []int64{}, Output: []int64{}, Cache: []int64{}, Uncached: []int64{}, FirstToken: []float64{}, OutputSpeed: []float64{}}
 	req := httptest.NewRequest(http.MethodGet, "/usage", nil)
 	req.Header.Set("Accept", "application/json")
@@ -62,6 +62,8 @@ func TestAdminUsageJSONContract(t *testing.T) {
 	require.Equal(t, "/usage", got.Filter.Action)
 	require.NotNil(t, got.Filter.ModelOptions)
 	require.Equal(t, int64(3), got.Totals.Calls)
+	require.Equal(t, 123.5, got.Totals.FirstToken)
+	require.Contains(t, rec.Body.String(), `"first_token":123.5`)
 }
 
 func TestAdminCallsJSONIncludesCursorAwareDetailURLs(t *testing.T) {

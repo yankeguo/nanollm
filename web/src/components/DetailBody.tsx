@@ -2,7 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import type { DetailData } from "../types";
 import type { Fetch } from "../lib/data";
 import { fetchDetailBody } from "../lib/detail";
-import { CopyButton } from "./CopyButton";
+import { JsonView } from "./JsonView";
 
 export function DetailBody({
   kind,
@@ -46,12 +46,33 @@ export function DetailBody({
   const title = kind === "request" ? "Request JSON" : "Response JSON";
   const icon = kind === "request" ? "icon-[lucide--arrow-up-right]" : "icon-[lucide--arrow-down-left]";
   return (
-    <section class={`card${kind === "request" ? " mb-6" : ""}`} aria-label={title}><div class="card-body">
-      <h2 class="mb-3 flex items-center gap-1.5 text-sm font-semibold text-zinc-300"><span class={`${icon} text-zinc-500`} /> {title}</h2>
-      {loading && <p class="text-sm text-zinc-500" role="status">Loading {kind} directly from {detail.direct ? "object storage" : "nanollm proxy"}…</p>}
-      {!loading && error && <p class="text-sm text-red-300" role="alert">{error}</p>}
-      {!loading && !error && text && <div class="group/code relative"><pre class="codebox">{text}</pre><CopyButton text={text} /></div>}
-      {!loading && !error && !text && <p class="text-sm text-zinc-500">detail unavailable</p>}
-    </div></section>
+    <section class="card mb-6" aria-label={title}>
+      <div class="card-body" aria-busy={loading}>
+        <h2 class="card-title mb-3"><span class={`${icon} text-fg-subtle`} aria-hidden="true" /> {title}</h2>
+        {loading && (
+          <div role="status" aria-live="polite">
+            <span class="sr-only">Loading {kind} directly from {detail.direct ? "object storage" : "nanollm proxy"}…</span>
+            <div class="flex flex-col gap-3" aria-hidden="true">
+              <div class="skeleton h-4 w-2/5" />
+              <div class="skeleton h-4 w-full" />
+              <div class="skeleton h-4 w-4/5" />
+            </div>
+          </div>
+        )}
+        {!loading && error && (
+          <div class="error-card" role="alert">
+            <span class="icon-[lucide--circle-alert] mt-0.5 text-lg" aria-hidden="true" />
+            <div><h3 class="font-semibold">Unable to load {kind}</h3><p class="mt-1 break-words">{error}</p></div>
+          </div>
+        )}
+        {!loading && !error && text && <JsonView text={text} />}
+        {!loading && !error && !text && (
+          <div class="empty">
+            <span class="empty-icon" aria-hidden="true"><span class="icon-[lucide--file-x]" /></span>
+            <p>No {kind} body is available for this call.</p>
+          </div>
+        )}
+      </div>
+    </section>
   );
 }

@@ -23,7 +23,7 @@ function usagePage(range = "7d"): PageData {
       from_rfc: range === "custom" ? "2026-01-01T00:00:00Z" : "",
       to_rfc: range === "custom" ? "2026-01-02T00:00:00Z" : "",
     },
-    totals: { calls: 1, input: 10, output: 5, cache: 2, uncached: 8 },
+    totals: { calls: 1, input: 10, output: 5, cache: 2, uncached: 8, first_token: 20 },
   };
 }
 

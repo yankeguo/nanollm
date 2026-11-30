@@ -119,11 +119,11 @@ describe("Calls filters", () => {
       expect(fetchMock).toHaveBeenCalledTimes(0);
       expect(pushState).toHaveBeenCalledTimes(0);
 
-      expect(container.querySelector("h2")?.textContent).toBe("Calls");
+      expect(container.querySelector("h2")?.textContent).toContain("Calls");
       expect(container.textContent).toContain("Only the current filter window is shown");
       expect(container.textContent).toContain("page by page");
       expect(container.textContent).not.toContain("Page 1 of");
-      expect(container.querySelectorAll("a[aria-current='page']")).toHaveLength(0);
+      expect(container.querySelectorAll("nav[aria-label='Calls pages'] a[aria-current='page']")).toHaveLength(0);
       const pagers = container.querySelectorAll("nav[aria-label='Calls pages']");
       expect(pagers).toHaveLength(2);
       pagers.forEach((pager) => expect(pager.querySelectorAll("a")).toHaveLength(2));
