@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -189,6 +190,165 @@ func TestAdminLogoutRequiresSessionAndSameOrigin(t *testing.T) {
 	}
 	require.NotNil(t, cookie)
 	require.True(t, cookie.MaxAge < 0)
+}
+
+// TestAdminLogoutSameOrigin pins the precedence between the two browser
+// signals. A validated Origin already proves the exact origin that initiated
+// the request, so Sec-Fetch-Site must not veto it; otherwise a browser that
+// reports "same-site" for a form on the admin host cannot log out (production
+// regression: "cross-site logout rejected"). Sec-Fetch-Site stays a strict
+// fallback only when Origin is absent (old browsers, non-browser clients).
+func TestAdminLogoutSameOrigin(t *testing.T) {
+	const host = "llm.wea.vin"
+	newRequest := func(origin, site, xfp string, useTLS bool) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/logout", nil)
+		req.Host = host
+		if useTLS {
+			req.TLS = &tls.ConnectionState{}
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if site != "" {
+			req.Header.Set("Sec-Fetch-Site", site)
+		}
+		if xfp != "" {
+			req.Header.Set("X-Forwarded-Proto", xfp)
+		}
+		return req
+	}
+
+	for _, tc := range []struct {
+		name   string
+		origin string
+		site   string
+		xfp    string
+		tls    bool
+		want   bool
+	}{
+		// Regression control: before the fix this returned false, so the
+		// production browser could never log out.
+		{
+			name:   "matching origin wins over same-site fetch metadata",
+			origin: "https://" + host, site: "same-site", xfp: "https",
+			want: true,
+		},
+		// A contradictory Fetch Metadata header cannot override a validated
+		// Origin: the browser attaches Origin itself for this POST.
+		{
+			name:   "matching origin wins over cross-site fetch metadata",
+			origin: "https://" + host, site: "cross-site", xfp: "https",
+			want: true,
+		},
+		{
+			name:   "matching origin with direct TLS",
+			origin: "https://" + host, site: "same-site", tls: true,
+			want: true,
+		},
+		{
+			name:   "origin host comparison is case-insensitive",
+			origin: "https://LLM.WEA.VIN", xfp: "https",
+			want: true,
+		},
+		{
+			name:   "non-matching origin rejected despite same-origin fetch metadata",
+			origin: "https://evil.example", site: "same-origin", xfp: "https",
+			want: false,
+		},
+		{
+			name:   "http origin rejected behind https forwarded proto",
+			origin: "http://" + host, xfp: "https",
+			want: false,
+		},
+		{
+			name:   "https origin rejected on plain http request",
+			origin: "https://" + host,
+			want:   false,
+		},
+		{
+			name: "same-site fetch metadata still rejected when origin is absent",
+			site: "same-site", xfp: "https",
+			want: false,
+		},
+		{
+			name: "cross-site fetch metadata rejected when origin is absent",
+			site: "cross-site", xfp: "https",
+			want: false,
+		},
+		{
+			name: "same-origin fetch metadata accepted when origin is absent",
+			site: "same-origin", xfp: "https",
+			want: true,
+		},
+		{
+			name: "none fetch metadata accepted when origin is absent",
+			site: "none",
+			want: true,
+		},
+		{
+			name: "no browser headers accepted for non-browser clients",
+			want: true,
+		},
+		{
+			name:   "origin with path rejected",
+			origin: "https://" + host + "/x", xfp: "https",
+			want: false,
+		},
+		{
+			name:   "origin with query rejected",
+			origin: "https://" + host + "?x=1", xfp: "https",
+			want: false,
+		},
+		{
+			name:   "origin with fragment rejected",
+			origin: "https://" + host + "#x", xfp: "https",
+			want: false,
+		},
+		{
+			name:   "origin with explicit default port rejected by strict host compare",
+			origin: "https://" + host + ":443", xfp: "https",
+			want: false,
+		},
+		{
+			name:   "malformed origin rejected",
+			origin: "://", xfp: "https",
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, adminLogoutSameOrigin(newRequest(tc.origin, tc.site, tc.xfp, tc.tls)))
+		})
+	}
+}
+
+// TestAdminLogoutAcceptsSameSiteFetchMetadataWithMatchingOrigin is the
+// end-to-end regression for the production 403: a valid session plus a form
+// POST whose Origin matches the admin host must clear the cookie even when the
+// browser labels the request "same-site".
+func TestAdminLogoutAcceptsSameSiteFetchMetadataWithMatchingOrigin(t *testing.T) {
+	cfg := adminTestCfg()
+	h := NewServer(cfg, nil, nil).Handler()
+
+	req := httptest.NewRequest(http.MethodPost, "/logout", nil)
+	req.Host = "llm.wea.vin"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("Origin", "https://llm.wea.vin")
+	req.Header.Set("Sec-Fetch-Site", "same-site")
+	addAdminTestCookie(req, cfg)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusFound, rec.Code)
+	require.Equal(t, "/login", rec.Header().Get("Location"))
+	var cleared *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == adminCookieName {
+			cleared = c
+		}
+	}
+	require.NotNil(t, cleared, "logout must clear the admin cookie")
+	require.True(t, cleared.MaxAge < 0)
+	require.True(t, cleared.Secure)
 }
 
 func TestAdminExpiredSessionJSONGets401(t *testing.T) {

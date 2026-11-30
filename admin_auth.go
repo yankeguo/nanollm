@@ -110,6 +110,11 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 
 // adminLogoutSameOrigin rejects browser cross-site POSTs while allowing
 // non-browser clients that send neither Origin nor Fetch Metadata headers.
+// A matching Origin is decisive: it already proves the exact origin that
+// initiated the request, so Sec-Fetch-Site adds nothing and must not veto it.
+// Browsers can report "same-site" for a form POST to this very origin (and
+// synthetic clients can send anything), and rejecting that breaks logout.
+// Sec-Fetch-Site remains a fallback only for requests that carry no Origin.
 func adminLogoutSameOrigin(r *http.Request) bool {
 	if origin := r.Header.Get("Origin"); origin != "" {
 		parsed, err := url.Parse(origin)
@@ -121,9 +126,7 @@ func adminLogoutSameOrigin(r *http.Request) bool {
 		if cookieSecure(r) {
 			scheme = "https"
 		}
-		if parsed.Scheme != scheme {
-			return false
-		}
+		return parsed.Scheme == scheme
 	}
 	switch r.Header.Get("Sec-Fetch-Site") {
 	case "", "same-origin", "none":

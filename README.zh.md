@@ -197,7 +197,7 @@ LLM 客户端可使用以下任一方式携带 `api_keys[].value`：
 
 登录失败限流是**每个 Server 一个全局失败槽（容量 1）**：错误凭据持槽并等待 1 秒后返回 401，持槽期间的额外错误登录立即返回 **429 `too many failed login attempts`**；成功登录不受限，失败路径最多只有一个睡眠 goroutine。该限流完全不读取 `RemoteAddr`、`X-Forwarded-For` 或其他客户端 IP 头，不信任可伪造的 XFF。
 
-管理端会话缺失或过期时，普通 HTML 导航 302 到 `/login`，`Accept: application/json` 请求则返回 **401 JSON**，前端会跳转登录页，不会把登录 HTML 当 JSON 或正文。`POST /logout` 需要有效会话，并拒绝跨站 `Origin` / `Sec-Fetch-Site` 信号。只有已认证管理端响应才把选用的 S3 public origin 加入 CSP 的 `img-src`、`media-src`、`connect-src`；`/login` 和未登录跳转不暴露该 origin。包含分号、逗号、空白、引号或反斜杠的 origin 会被拒绝，不会插值进 CSP。
+管理端会话缺失或过期时，普通 HTML 导航 302 到 `/login`，`Accept: application/json` 请求则返回 **401 JSON**，前端会跳转登录页，不会把登录 HTML 当 JSON 或正文。`POST /logout` 需要有效会话并校验浏览器来源：请求带 `Origin` 时，其 host 与 scheme 必须精确匹配请求 Host 与预期协议（TLS，或可信的 `X-Forwarded-Proto: https`），且该校验是决定性的——`Sec-Fetch-Site: same-site` 不能否决已通过校验的 `Origin`；`Origin` 缺失时（老浏览器、非浏览器客户端）才回退到 `Sec-Fetch-Site` 严格白名单，只接受 `same-origin`、`none` 或缺失该头，因此无 `Origin` 的 `same-site`/`cross-site` 请求仍被拒绝。只有已认证管理端响应才把选用的 S3 public origin 加入 CSP 的 `img-src`、`media-src`、`connect-src`；`/login` 和未登录跳转不暴露该 origin。包含分号、逗号、空白、引号或反斜杠的 origin 会被拒绝，不会插值进 CSP。
 
 HTTPS 部署中，仅当请求使用 TLS，或 `X-Forwarded-Proto` 是单值 `https`（**大小写不敏感**），且请求 Host 不是 `localhost`、`.localhost` 子域或 loopback IP 时，nanollm 才设置 **`Strict-Transport-Security: max-age=31536000`**。明文 HTTP 与 localhost/loopback 不设置 HSTS，也不添加 `includeSubDomains` 或 `preload`。反向代理后只允许可信代理设置或覆盖 `X-Forwarded-Proto` 并透传原始请求 Host；这与 Secure Cookie 判定共享同一信任边界，不能把客户端任意提供的 XFP 直接转发给 nanollm。
 
@@ -752,6 +752,7 @@ Usage/Calls 的筛选和 Calls 分页使用局部 fetch 更新当前页面，配
 - **详情初始请求 413**：存储的 `meta.json` 大于 4 MiB 管理端读取上限；这不是正文大小限制。
 - **详情初始请求/代理 502**：对象存储读取或 presign 失败，不等同于对象不存在；默认直连正文失败不会由 nanollm 改写成 502。
 - **并发错误登录返回 429**：已有一个错误登录持有全局 1 秒失败槽，这是预期行为；限流不根据 XFF/客户端 IP 分桶。
+- **登出返回 403 `cross-site logout rejected`**：带 `Origin` 时其 host/scheme 与请求 Host、预期协议不一致；或没有 `Origin` 且 `Sec-Fetch-Site` 为 `same-site`/`cross-site`。已通过校验的 `Origin` 优先且已足够；浏览器把同站表单 POST 标成 `Sec-Fetch-Site: same-site` 时不再拦截。反向代理场景检查是否透传原始 `Host`，以及可信代理提供的 `X-Forwarded-Proto` 是否为 `https`。
 - **本地 HTTP 没有 HSTS**：预期行为；需要 TLS 或可信的单值 XFP=https（大小写不敏感），且 Host 不能是 localhost/.localhost/loopback。
 - **正文直连 403**：浏览器会重新获取详情元数据并仅重试一次，以处理过期 presign；重复 403 仍需检查对象策略、签名、CDN 行为或 TTL，不会无限重试。
 - **正文 CORS/preflight 失败**：在浏览器实际访问的 bucket、CDN 或自定义域名上配置 CORS，而不是只配置内部 endpoint；public endpoint 可达、对象授权与 CORS 缺一不可。
