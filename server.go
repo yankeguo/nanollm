@@ -14,17 +14,21 @@ type Server struct {
 	Client   *http.Client
 	Logger   CallLogger
 	DB       *gorm.DB
+	Store    CallDetailStore
 	adminKey []byte
 	started  int64
 }
 
-func NewServer(cfg *Config, logger CallLogger, db *gorm.DB) *Server {
+func NewServer(cfg *Config, logger CallLogger, db *gorm.DB, stores ...CallDetailStore) *Server {
 	s := &Server{
 		Config:  cfg,
 		Client:  defaultClient,
 		Logger:  logger,
 		DB:      db,
 		started: time.Now().Unix(),
+	}
+	if len(stores) > 0 {
+		s.Store = stores[0]
 	}
 	if cfg != nil {
 		s.adminKey = adminCookieKey(cfg.Admin.Username, cfg.Admin.Password)
@@ -72,7 +76,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /ollama.com/api/chat", ochat)
 	sysone := s.requireAPIKey(&Proxy{Config: s.Config, Client: s.Client, Logger: s.Logger, Protocol: protocolTypeSafeSystemOne}, protocolTypeSafeSystemOne)
 	mux.Handle("POST /api.typesafe.ai/v1/systemone", sysone)
-	return withSecurityHeaders(mux)
+	var publicOrigin string
+	if store, ok := s.Store.(interface{ PublicOrigin() string }); ok {
+		publicOrigin = store.PublicOrigin()
+	}
+	return withSecurityHeaders(mux, publicOrigin)
 }
 
 // isAdminPage reports whether a path serves the cookie-authenticated
@@ -89,7 +97,14 @@ func isAdminPage(path string) bool {
 	return false
 }
 
-func withSecurityHeaders(next http.Handler) http.Handler {
+func withSecurityHeaders(next http.Handler, publicOrigins ...string) http.Handler {
+	mediaSources := "'self'"
+	imageSources := "'self' data:"
+	if len(publicOrigins) > 0 && strings.TrimSpace(publicOrigins[0]) != "" {
+		origin := strings.TrimSpace(publicOrigins[0])
+		mediaSources += " " + origin
+		imageSources += " " + origin
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
@@ -101,8 +116,8 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 				"default-src 'none'",
 				"script-src 'self'",
 				"style-src 'self' 'unsafe-inline'",
-				"img-src 'self' data:",
-				"media-src 'self'",
+				"img-src " + imageSources,
+				"media-src " + mediaSources,
 				"connect-src 'self'",
 				"form-action 'self'",
 				"base-uri 'none'",

@@ -1,6 +1,25 @@
 mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
-# detail_retain: 168h
+# Optional S3-compatible detail storage. If omitted, nanollm logs a WARN and
+# keeps only the slim llm_call_index rows (the proxy remains available).
+# Non-empty S3_*/AWS_*/COS_*/OSS_*/MINIO_* environment variables override YAML.
+# s3:
+#   # Programmatic/internal endpoint; use the browser-reachable endpoint below
+#   # for presigned attachment URLs. Both must be full http(s) URLs.
+#   endpoint: http://minio.internal:9000
+#   public_endpoint: https://s3.example.com
+#   bucket: nanollm
+#   region: us-east-1
+#   access_key_id: REPLACE_ME
+#   secret_access_key: REPLACE_ME
+#   use_path_style: true
+#   # true requires an anonymous-read bucket/object policy; false presigns GETs.
+#   public_read: false
+#   presign_ttl: 168h
+#   # request/response/meta JSON at or above this byte count is gzip-compressed;
+#   # 0 disables compression. Objects larger than 1 MiB use streaming uploads.
+#   gzip_threshold: 1048576
+#   prefix: nanollm
 admin:
   username: admin
   password: REPLACE_ME

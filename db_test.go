@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -36,10 +37,7 @@ func TestNormalizeMySQLDSNBare(t *testing.T) {
 	require.Equal(t, "'UTC'", cfg.Params["time_zone"])
 }
 
-func TestClipBlobAndError(t *testing.T) {
-	require.Nil(t, clipBlob(nil))
-	require.Equal(t, []byte("ok"), clipBlob([]byte("ok")))
-	require.Nil(t, clipBlob(make([]byte, maxMediumBlob+1)))
+func TestClipError(t *testing.T) {
 	require.Equal(t, "short", clipError("short"))
 	long := make([]byte, maxErrorLen+10)
 	for i := range long {
@@ -56,36 +54,11 @@ func TestClipErrorUTF8(t *testing.T) {
 	require.Equal(t, prefix, got)
 }
 
-func TestDetailRetainDefault(t *testing.T) {
-	require.Equal(t, 168*time.Hour, Config{}.detailRetain())
-	require.Equal(t, time.Duration(0), Config{DetailRetain: retainDuration{set: true}}.detailRetain())
-}
-
-func TestPruneAsyncThrottle(t *testing.T) {
-	var n int
-	l := &gormCallLogger{pruneFn: func() error {
-		n++
-		return nil
-	}}
-	for i := 0; i < pruneEveryN-1; i++ {
-		l.pruneAsync()
-		require.Equal(t, i+1, l.sincePrune)
-		require.Equal(t, 0, n)
-	}
-	l.pruneAsync()
-	require.Equal(t, 0, l.sincePrune)
-	require.Equal(t, 1, n)
-
-	l.pruneAsync()
-	require.Equal(t, 1, l.sincePrune)
-	require.Equal(t, 1, n)
-}
-
 // TestUsageSeriesMetricAveragesMySQL verifies the /usage chart filters against
 // a real MySQL instance. It is opt-in because unit tests must not start or
 // require a database: set NANOLLM_TEST_MYSQL_DSN to a *disposable* MySQL 8.x
 // database (for example a local `docker run mysql:8.4` container). The test
-// owns and truncates llm_calls, so never point it at production.
+// owns and truncates llm_call_index, so never point it at production.
 func TestUsageSeriesMetricAveragesMySQL(t *testing.T) {
 	rawDSN := os.Getenv("NANOLLM_TEST_MYSQL_DSN")
 	if rawDSN == "" {
@@ -100,11 +73,11 @@ func TestUsageSeriesMetricAveragesMySQL(t *testing.T) {
 			_ = sqlDB.Close()
 		}
 	})
-	require.NoError(t, db.AutoMigrate(&LLMCall{}))
-	require.NoError(t, db.Exec("DELETE FROM llm_calls").Error)
+	require.NoError(t, db.AutoMigrate(&LLMCallIndex{}))
+	require.NoError(t, db.Exec("DELETE FROM llm_call_index").Error)
 
 	base := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
-	rows := []LLMCall{
+	rows := []LLMCallIndex{
 		// Measurable SSE sample.
 		{CreatedAt: base, Model: "m", Provider: "p", ResponseMode: responseModeSSE, FirstTokenMs: 100, OutputTokens: 10, OutputSpeed: 20, HTTPStatus: 200},
 		// SSE with no output tokens: counted for speed, excluded from TTFT.
@@ -115,6 +88,9 @@ func TestUsageSeriesMetricAveragesMySQL(t *testing.T) {
 		{CreatedAt: base.Add(3 * time.Minute), Model: "m", Provider: "p", ResponseMode: "", FirstTokenMs: 5000, OutputTokens: 10, OutputSpeed: 1000, HTTPStatus: 200},
 		// Measurable NDJSON sample.
 		{CreatedAt: base.Add(4 * time.Minute), Model: "m", Provider: "p", ResponseMode: responseModeNDJSON, FirstTokenMs: 600, OutputTokens: 5, OutputSpeed: 100, HTTPStatus: 200},
+	}
+	for i := range rows {
+		rows[i].ID = fmt.Sprintf("test-call-%02d", i)
 	}
 	require.NoError(t, db.Create(&rows).Error)
 

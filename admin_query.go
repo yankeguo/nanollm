@@ -22,7 +22,7 @@ type usageBucket struct {
 }
 
 type callListRow struct {
-	ID           uint64
+	ID           string
 	CreatedAt    time.Time
 	Model        string
 	Provider     string
@@ -36,11 +36,12 @@ type callListRow struct {
 	OutputSpeed  float64
 	HTTPStatus   int
 	Error        string
+	S3Missing    bool
 	HasDetail    bool
 }
 
 // outcomeSQL maps an outcome filter to a WHERE clause. The four outcomes
-// partition llm_calls: ok (2xx, no error), canceled (client disconnected,
+// partition llm_call_index: ok (2xx, no upstream error), canceled (client disconnected,
 // before or after the response started), no_response (no HTTP status ever
 // arrived, e.g. transport failure), error (anything else with an HTTP
 // status: 4xx/5xx, rewrite failures, mid-stream copy errors).
@@ -99,7 +100,7 @@ func applyAdminFilter(q *gorm.DB, f adminFilter, skip string) *gorm.DB {
 // incomplete, and legacy rows via response_mode; TTFT additionally requires
 // output tokens so usage-less/zero-output streams cannot skew latency. These
 // expressions are constants so their filter contract is unit-tested without a
-// database (see TestUsageMetricSQLContract).
+// database (see TestUsageMetricSQLContract). Legacy rows are not read.
 const (
 	usageTTFTAvgSQL  = `AVG(CASE WHEN response_mode IN ('sse', 'ndjson') AND output_tokens > 0 THEN NULLIF(first_token_ms, 0) END)`
 	usageSpeedAvgSQL = `AVG(CASE WHEN response_mode IN ('sse', 'ndjson') THEN NULLIF(output_speed, 0) END)`
@@ -111,7 +112,7 @@ const (
        COALESCE(SUM(uncached_tokens), 0) AS uncached,
        COALESCE(` + usageTTFTAvgSQL + `, 0) AS first_token_ms,
        COALESCE(` + usageSpeedAvgSQL + `, 0) AS output_speed
-FROM llm_calls
+FROM llm_call_index
 WHERE 1=1`
 )
 
@@ -150,7 +151,7 @@ func queryDistinct(db *gorm.DB, f adminFilter, col string) ([]string, error) {
 		return nil, nil
 	}
 	var names []string
-	err := applyAdminFilter(db.Model(&LLMCall{}), f, col).
+	err := applyAdminFilter(db.Model(&LLMCallIndex{}), f, col).
 		Distinct().
 		Order(col+" ASC").
 		Limit(adminDistinctLimit).
@@ -159,13 +160,13 @@ func queryDistinct(db *gorm.DB, f adminFilter, col string) ([]string, error) {
 }
 
 func listCalls(db *gorm.DB, f adminFilter, offset, limit int) ([]callListRow, int64, error) {
-	q := applyAdminFilter(db.Model(&LLMCall{}), f, "")
+	q := applyAdminFilter(db.Model(&LLMCallIndex{}), f, "")
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 	var rows []callListRow
-	err := q.Select("id, created_at, model, provider, api_key_name, input_tokens, output_tokens, cache_tokens, response_mode, ttfb_ms, first_token_ms, output_speed, http_status, error, (request_json IS NOT NULL OR response_json IS NOT NULL) AS has_detail").
+	err := q.Select("id, created_at, model, provider, api_key_name, input_tokens, output_tokens, cache_tokens, response_mode, ttfb_ms, first_token_ms, output_speed, http_status, error, s3_missing, (s3_prefix != '') AS has_detail").
 		Order("id DESC").Offset(offset).Limit(limit).Find(&rows).Error
 	return rows, total, err
 }

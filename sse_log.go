@@ -66,7 +66,7 @@ func (w *sseLogWriter) consume() {
 			w.handleEvent(ev)
 		}
 	}
-	if len(w.acc)+len(w.carry) > maxMediumBlob {
+	if len(w.acc)+len(w.carry) > maxInlineDetailBytes {
 		w.flushPending()
 		w.writeOut(w.acc)
 		w.writeOut(w.carry)

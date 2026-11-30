@@ -109,7 +109,7 @@ if (holder) {
     });
   });
 
-  // 0 marks a bucket with no measurable streaming calls (or only JSON/legacy/
+  // 0 marks a bucket with no measurable streaming calls (or only JSON/unclassified/
   // unmeasurable rows); map it to null so the line shows a gap instead of
   // dipping to zero.
   const gaps = (series: number[]) => series.map((v) => (v > 0 ? v : null));

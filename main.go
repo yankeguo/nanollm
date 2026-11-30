@@ -47,9 +47,17 @@ func main() {
 		}
 	}()
 
+	objectStore := rg.Must(NewObjectStore(cfg.S3))
+	var detailStore CallDetailStore
+	if objectStore != nil {
+		detailStore = objectStore
+	} else {
+		log.Print("WARN: s3 is not configured; call details and attachments are disabled, slim MySQL indexes remain available")
+	}
+
 	srv := &http.Server{
 		Addr:              listen,
-		Handler:           NewServer(cfg, newGormCallLogger(db, cfg.detailRetain()), db).Handler(),
+		Handler:           NewServer(cfg, newGormCallLogger(db, detailStore), db, detailStore).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}

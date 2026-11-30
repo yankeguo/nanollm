@@ -1355,20 +1355,6 @@ func TestProxyResponseModeAndUnmeasurableMetrics(t *testing.T) {
 	}
 }
 
-func TestCapBuffer(t *testing.T) {
-	buf := &capBuffer{max: 8}
-	n, err := io.Copy(buf, bytes.NewReader(bytes.Repeat([]byte("x"), 32)))
-	require.NoError(t, err)
-	require.Equal(t, int64(32), n)
-	require.Equal(t, 8, len(buf.Bytes()))
-
-	var dst bytes.Buffer
-	mw := io.MultiWriter(&dst, &capBuffer{max: 4})
-	_, err = io.Copy(mw, bytes.NewReader([]byte("hello world")))
-	require.NoError(t, err)
-	require.Equal(t, "hello world", dst.String())
-}
-
 func TestProxySkipsOtherFormatProviders(t *testing.T) {
 	var openaiHits, anthHits atomic.Int32
 	openaiUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

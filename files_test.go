@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -177,38 +176,10 @@ func TestFileKind(t *testing.T) {
 	require.Equal(t, "file", fileKind("image/svg+xml"))
 }
 
-func TestInlineFileMime(t *testing.T) {
-	for _, mime := range []string{
-		"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif",
-		"video/mp4", "video/webm", "video/ogg",
-		"audio/wav", "audio/mpeg", "application/pdf",
-		" IMAGE/PNG ",
-	} {
-		require.True(t, inlineFileMime(mime), mime)
-	}
-	for _, mime := range []string{
-		"", "text/html", "text/plain", "image/svg+xml", "application/xhtml+xml",
-		"application/octet-stream", "image/tiff", "video/avi",
-	} {
-		require.False(t, inlineFileMime(mime), mime)
-	}
-}
-
 func TestRetainableBlob(t *testing.T) {
 	require.False(t, retainableBlob(nil))
-	require.False(t, retainableBlob(make([]byte, maxMediumBlob+1)))
+	require.False(t, retainableBlob(make([]byte, maxInlineDetailBytes+1)))
 	require.True(t, retainableBlob([]byte(`{"a":1}`)))
-}
-
-func TestPruneFileScope(t *testing.T) {
-	now := time.Date(2026, 8, 23, 12, 0, 0, 0, time.UTC)
-	cutoff, all := pruneFileScope(0, now)
-	require.True(t, all)
-	require.True(t, cutoff.IsZero())
-
-	cutoff, all = pruneFileScope(24*time.Hour, now)
-	require.False(t, all)
-	require.Equal(t, now.Add(-24*time.Hour), cutoff)
 }
 
 func TestFilePlaceholder(t *testing.T) {

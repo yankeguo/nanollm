@@ -1,0 +1,621 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+)
+
+const defaultS3Region = "us-east-1"
+
+// ErrS3Missing identifies a missing S3 object. Other S3 failures, including a
+// missing bucket or an authentication failure, are not mapped to this error.
+var ErrS3Missing = errors.New("s3 object missing")
+
+// ObjectStore stores call details and content-addressed attachments in S3.
+// The data client and the presign client intentionally use separate endpoints.
+type ObjectStore struct {
+	client         *s3.Client
+	presign        *s3.PresignClient
+	bucket         string
+	prefix         string
+	publicEndpoint url.URL
+	publicRead     bool
+	usePathStyle   bool
+	presignTTL     time.Duration
+	gzipThreshold  int64
+	secrets        []string
+}
+
+// NewObjectStore constructs an S3 object store. An empty bucket disables S3
+// and returns (nil, nil). Empty endpoints use AWS S3; an empty public endpoint
+// inherits the internal endpoint. Empty static credentials use the AWS default
+// credential chain.
+func NewObjectStore(cfg S3Config) (*ObjectStore, error) {
+	if cfg.Bucket == "" {
+		return nil, nil
+	}
+
+	fail := func(err error) (*ObjectStore, error) {
+		return nil, errors.New(redactS3Secrets(err.Error(), cfg.AccessKeyID, cfg.SecretAccessKey))
+	}
+	cfg.Bucket = strings.TrimSpace(cfg.Bucket)
+	if cfg.Bucket == "" || strings.Contains(cfg.Bucket, "/") || strings.ContainsAny(cfg.Bucket, "\r\n\t ") {
+		return fail(errors.New("s3: bucket must be a non-empty bucket name"))
+	}
+	if (cfg.AccessKeyID == "") != (cfg.SecretAccessKey == "") {
+		return fail(errors.New("s3: access key id and secret access key must be set together"))
+	}
+	if cfg.PresignTTL <= 0 {
+		cfg.PresignTTL = defaultS3PresignTTL
+	}
+	if cfg.GzipThreshold < 0 {
+		return fail(errors.New("s3: gzip threshold must be non-negative"))
+	}
+	prefix, err := normalizeS3Prefix(cfg.Prefix)
+	if err != nil {
+		return fail(err)
+	}
+	region := strings.TrimSpace(cfg.Region)
+	if region == "" {
+		region = defaultS3Region
+	}
+
+	endpoint, err := parseS3Endpoint("endpoint", cfg.Endpoint)
+	if err != nil {
+		return fail(err)
+	}
+	publicRaw := cfg.PublicEndpoint
+	if strings.TrimSpace(publicRaw) == "" {
+		publicRaw = cfg.Endpoint
+	}
+	publicEndpoint, err := parseS3Endpoint("public endpoint", publicRaw)
+	if err != nil {
+		return fail(err)
+	}
+	if publicEndpoint == nil {
+		publicEndpoint = &url.URL{
+			Scheme: "https",
+			Host:   fmt.Sprintf("s3.%s.amazonaws.com", region),
+		}
+	}
+
+	loadOptions := []func(*awsconfig.LoadOptions) error{
+		awsconfig.WithRegion(region),
+	}
+	if cfg.AccessKeyID != "" {
+		loadOptions = append(loadOptions, awsconfig.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
+		))
+	}
+	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), loadOptions...)
+	if err != nil {
+		return fail(fmt.Errorf("s3: load AWS config: %w", err))
+	}
+
+	newClient := func(ep *url.URL) *s3.Client {
+		return s3.NewFromConfig(awsCfg, func(options *s3.Options) {
+			options.UsePathStyle = cfg.UsePathStyle
+			// Automatic header checksums require rewinding an unseekable stream;
+			// trailing checksums are HTTPS-only. PutObject does not require a
+			// checksum, so leave it opt-in to support plain-HTTP MinIO streaming.
+			options.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+			options.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+			if ep != nil {
+				options.BaseEndpoint = aws.String(ep.String())
+			}
+		})
+	}
+	client := newClient(endpoint)
+	publicClient := newClient(publicEndpoint)
+
+	return &ObjectStore{
+		client:         client,
+		presign:        s3.NewPresignClient(publicClient),
+		bucket:         cfg.Bucket,
+		prefix:         prefix,
+		publicEndpoint: *publicEndpoint,
+		publicRead:     cfg.PublicRead,
+		usePathStyle:   cfg.UsePathStyle,
+		presignTTL:     cfg.PresignTTL,
+		gzipThreshold:  cfg.GzipThreshold,
+		secrets:        []string{cfg.AccessKeyID, cfg.SecretAccessKey},
+	}, nil
+}
+
+// Put stores an object. A negative size means unknown length and lets the SDK
+// stream the body without buffering it in memory.
+func (o *ObjectStore) Put(ctx context.Context, key, contentType string, body io.Reader, size int64) error {
+	if o == nil {
+		return errors.New("s3: object store is disabled")
+	}
+	if body == nil {
+		return errors.New("s3: put body is required")
+	}
+	objectKey, err := o.objectKey(key)
+	if err != nil {
+		return err
+	}
+	input := &s3.PutObjectInput{
+		Bucket: aws.String(o.bucket),
+		Key:    aws.String(objectKey),
+		Body:   body,
+	}
+	if contentType != "" {
+		input.ContentType = aws.String(contentType)
+	}
+	if size >= 0 {
+		input.ContentLength = aws.Int64(size)
+	}
+	return o.put(ctx, input)
+}
+
+func (o *ObjectStore) put(ctx context.Context, input *s3.PutObjectInput) error {
+	if input.ContentLength == nil {
+		cleanup, err := makeS3BodySeekable(input)
+		if err != nil {
+			return o.wrapError("spool", aws.ToString(input.Key), err)
+		}
+		defer cleanup()
+	}
+	_, err := o.client.PutObject(ctx, input, func(options *s3.Options) {
+		if _, seekable := input.Body.(io.Seeker); !seekable {
+			// SigV4 otherwise tries to rewind the pipe to hash its payload. A
+			// known ContentLength does not make a one-pass reader seekable.
+			options.APIOptions = append(options.APIOptions, v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware)
+		}
+	})
+	if err != nil {
+		return o.wrapError("put", aws.ToString(input.Key), err)
+	}
+	return nil
+}
+
+// makeS3BodySeekable determines an unknown stream length without a full-memory
+// buffer. Seekable inputs are measured in place; one-pass inputs are copied to a
+// mode-0600 temporary file. MinIO and other S3-compatible providers reject some
+// unknown-length unsigned uploads with 411 MissingContentLength.
+func makeS3BodySeekable(input *s3.PutObjectInput) (func(), error) {
+	if seeker, ok := input.Body.(io.Seeker); ok {
+		current, err := seeker.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return nil, err
+		}
+		end, err := seeker.Seek(0, io.SeekEnd)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := seeker.Seek(current, io.SeekStart); err != nil {
+			return nil, err
+		}
+		input.ContentLength = aws.Int64(end - current)
+		return func() {}, nil
+	}
+	file, size, err := spoolS3Reader(input.Body)
+	if err != nil {
+		return nil, err
+	}
+	input.Body = file
+	input.ContentLength = aws.Int64(size)
+	return func() {
+		_ = file.Close()
+		_ = os.Remove(file.Name())
+	}, nil
+}
+
+func spoolS3Reader(body io.Reader) (*os.File, int64, error) {
+	file, err := os.CreateTemp("", "nanollm-s3-put-*")
+	if err != nil {
+		return nil, 0, err
+	}
+	size, err := io.Copy(file, body)
+	if err != nil {
+		_ = file.Close()
+		_ = os.Remove(file.Name())
+		return nil, 0, err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		_ = file.Close()
+		_ = os.Remove(file.Name())
+		return nil, 0, err
+	}
+	return file, size, nil
+}
+
+// PutJSON stores JSON, compressing it when its uncompressed size reaches the
+// configured positive threshold. The returned size is the number of bytes sent
+// to S3 after any compression.
+func (o *ObjectStore) PutJSON(ctx context.Context, key string, body []byte) (storedBytes int64, err error) {
+	return o.PutJSONReader(ctx, key, bytes.NewReader(body), int64(len(body)))
+}
+
+// PutJSONReader is the streaming form of PutJSON. size is the uncompressed
+// source size, or -1 when unknown. Neither the source nor the compressed stream
+// is buffered in full by the object store.
+func (o *ObjectStore) PutJSONReader(ctx context.Context, key string, body io.Reader, size int64) (storedBytes int64, err error) {
+	if o == nil {
+		return 0, errors.New("s3: object store is disabled")
+	}
+	if body == nil {
+		return 0, errors.New("s3: JSON body is required")
+	}
+	if size < 0 {
+		file, measured, err := spoolS3Reader(body)
+		if err != nil {
+			return 0, o.wrapError("spool", key, err)
+		}
+		defer func() {
+			_ = file.Close()
+			_ = os.Remove(file.Name())
+		}()
+		body = file
+		size = measured
+	}
+	if o.gzipThreshold <= 0 || size < o.gzipThreshold {
+		counter := &s3CountingReader{reader: body}
+		if err := o.Put(ctx, key, "application/json", counter, size); err != nil {
+			return 0, err
+		}
+		return counter.n, nil
+	}
+	objectKey, err := o.objectKey(key)
+	if err != nil {
+		return 0, err
+	}
+
+	reader, writer := io.Pipe()
+	counter := &s3CountingWriter{writer: writer}
+	done := make(chan struct{})
+	var compressErr error
+	go func() {
+		defer close(done)
+		gzipWriter := gzip.NewWriter(counter)
+		if _, err := io.Copy(gzipWriter, body); err != nil {
+			compressErr = err
+		}
+		if err := gzipWriter.Close(); compressErr == nil {
+			compressErr = err
+		}
+		writer.CloseWithError(compressErr)
+	}()
+
+	input := &s3.PutObjectInput{
+		Bucket:          aws.String(o.bucket),
+		Key:             aws.String(objectKey),
+		Body:            reader,
+		ContentType:     aws.String("application/json"),
+		ContentEncoding: aws.String("gzip"),
+	}
+	putErr := o.put(ctx, input)
+	if putErr != nil {
+		reader.CloseWithError(putErr)
+	} else {
+		reader.Close()
+	}
+	<-done
+	if putErr != nil {
+		return 0, putErr
+	}
+	if compressErr != nil {
+		return 0, o.wrapError("compress", objectKey, compressErr)
+	}
+	return counter.n, nil
+}
+
+// Get retrieves an object and transparently decompresses gzip content.
+func (o *ObjectStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if o == nil {
+		return nil, errors.New("s3: object store is disabled")
+	}
+	objectKey, err := o.objectKey(key)
+	if err != nil {
+		return nil, err
+	}
+	output, err := o.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(o.bucket),
+		Key:    aws.String(objectKey),
+	})
+	if err != nil {
+		if isS3NotFound(err) {
+			return nil, fmt.Errorf("%w: %s", ErrS3Missing, objectKey)
+		}
+		return nil, o.wrapError("get", objectKey, err)
+	}
+	if output.Body == nil {
+		return nil, fmt.Errorf("s3: get %q returned an empty body", objectKey)
+	}
+	encoding := strings.ToLower(strings.TrimSpace(aws.ToString(output.ContentEncoding)))
+	if encoding != "gzip" && encoding != "x-gzip" {
+		return output.Body, nil
+	}
+	gzipReader, err := gzip.NewReader(output.Body)
+	if err != nil {
+		output.Body.Close()
+		return nil, o.wrapError("decompress", objectKey, err)
+	}
+	return &s3GzipReadCloser{Reader: gzipReader, gzip: gzipReader, body: output.Body}, nil
+}
+
+// PublicOrigin returns the origin used by file URLs for CSP source lists. It
+// never includes the endpoint's base path or an object key.
+func (o *ObjectStore) PublicOrigin() string {
+	if o == nil {
+		return ""
+	}
+	host := o.publicEndpoint.Host
+	if !o.publicUsesPathStyle() {
+		host = o.bucket + "." + host
+	}
+	return (&url.URL{Scheme: o.publicEndpoint.Scheme, Host: host}).String()
+}
+
+// FileURL returns an unauthenticated public URL when publicRead is enabled,
+// and otherwise returns a URL signed with the independent public client.
+func (o *ObjectStore) FileURL(ctx context.Context, sha string) (string, error) {
+	if o == nil {
+		return "", errors.New("s3: object store is disabled")
+	}
+	if !validS3FileSHA256(sha) {
+		return "", errors.New("s3: invalid file SHA256")
+	}
+	objectKey, err := o.objectKey(path.Join("files", sha))
+	if err != nil {
+		return "", err
+	}
+	if o.publicRead {
+		return o.publicObjectURL(objectKey), nil
+	}
+	request, err := o.presign.PresignGetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(o.bucket),
+		Key:    aws.String(objectKey),
+	}, func(options *s3.PresignOptions) {
+		options.Expires = o.presignTTL
+	})
+	if err != nil {
+		return "", o.wrapError("presign", objectKey, err)
+	}
+	parsed, err := url.Parse(request.URL)
+	if err != nil {
+		return "", o.wrapError("parse presigned URL", objectKey, err)
+	}
+	if err := o.assertPublicURL(parsed); err != nil {
+		return "", err
+	}
+	return request.URL, nil
+}
+
+// PutFile stores an attachment at files/<sha>, skipping the upload when the
+// content-addressed object already exists.
+func (o *ObjectStore) PutFile(ctx context.Context, sha, mime string, body io.Reader, size int64) error {
+	if o == nil {
+		return errors.New("s3: object store is disabled")
+	}
+	if !validS3FileSHA256(sha) {
+		return errors.New("s3: invalid file SHA256")
+	}
+	if body == nil {
+		return errors.New("s3: put file body is required")
+	}
+	key := path.Join("files", sha)
+	objectKey, err := o.objectKey(key)
+	if err != nil {
+		return err
+	}
+	_, err = o.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(o.bucket),
+		Key:    aws.String(objectKey),
+	})
+	if err == nil {
+		return nil
+	}
+	if !isS3NotFound(err) {
+		return o.wrapError("head", objectKey, err)
+	}
+	return o.Put(ctx, key, mime, body, size)
+}
+
+func (o *ObjectStore) objectKey(key string) (string, error) {
+	key = strings.TrimLeft(key, "/")
+	if key == "" {
+		return "", errors.New("s3: object key is required")
+	}
+	for _, part := range strings.Split(key, "/") {
+		if part == ".." {
+			return "", errors.New("s3: object key must not contain parent path segments")
+		}
+	}
+	key = path.Clean(key)
+	if key == "." || key == ".." || strings.HasPrefix(key, "../") {
+		return "", errors.New("s3: invalid object key")
+	}
+	if o.prefix == "" {
+		return key, nil
+	}
+	return o.prefix + "/" + key, nil
+}
+
+func validS3FileSHA256(sha string) bool {
+	if len(sha) != 64 {
+		return false
+	}
+	for i := range len(sha) {
+		c := sha[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeS3Prefix(prefix string) (string, error) {
+	prefix = strings.Trim(strings.TrimSpace(prefix), "/")
+	if prefix == "" {
+		return "", nil
+	}
+	for _, part := range strings.Split(prefix, "/") {
+		if part == ".." {
+			return "", errors.New("s3: prefix must not contain parent path segments")
+		}
+	}
+	prefix = path.Clean(prefix)
+	if prefix == "." || prefix == ".." || strings.HasPrefix(prefix, "../") {
+		return "", errors.New("s3: invalid prefix")
+	}
+	return prefix, nil
+}
+
+func parseS3Endpoint(name, raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("s3: %s is invalid: %w", name, err)
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return nil, fmt.Errorf("s3: %s must be an absolute HTTP or HTTPS URL", name)
+	}
+	if parsed.User != nil {
+		return nil, fmt.Errorf("s3: %s must not contain user information", name)
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, fmt.Errorf("s3: %s must not contain a query or fragment", name)
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	return parsed, nil
+}
+
+func (o *ObjectStore) publicUsesPathStyle() bool {
+	return o.usePathStyle || net.ParseIP(o.publicEndpoint.Hostname()) != nil || o.publicEndpoint.Hostname() == "localhost"
+}
+
+func (o *ObjectStore) publicObjectURL(objectKey string) string {
+	result := o.publicEndpoint
+	parts := []string{result.Path}
+	if o.publicUsesPathStyle() {
+		parts = append(parts, o.bucket)
+	} else {
+		result.Host = o.bucket + "." + result.Host
+	}
+	parts = append(parts, objectKey)
+	result.Path = path.Join(parts...)
+	if !strings.HasPrefix(result.Path, "/") {
+		result.Path = "/" + result.Path
+	}
+	result.RawPath = ""
+	result.RawQuery = ""
+	result.Fragment = ""
+	return result.String()
+}
+
+func (o *ObjectStore) assertPublicURL(parsed *url.URL) error {
+	pathStyleHost := parsed.Host == o.publicEndpoint.Host
+	virtualHost := parsed.Host == o.bucket+"."+o.publicEndpoint.Host
+	if !pathStyleHost && !virtualHost {
+		return fmt.Errorf("s3: presigned URL host %q is not the public endpoint host", parsed.Host)
+	}
+	if parsed.Scheme != o.publicEndpoint.Scheme {
+		return fmt.Errorf("s3: presigned URL scheme %q is not the public endpoint scheme", parsed.Scheme)
+	}
+	return nil
+}
+
+func isS3NotFound(err error) bool {
+	var noSuchKey *types.NoSuchKey
+	if errors.As(err, &noSuchKey) {
+		return true
+	}
+	var notFound *types.NotFound
+	if errors.As(err, &notFound) {
+		return true
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NoSuchKey", "NotFound", "404":
+			return true
+		}
+	}
+	return false
+}
+
+type s3CountingReader struct {
+	reader io.Reader
+	n      int64
+}
+
+func (r *s3CountingReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.n += int64(n)
+	return n, err
+}
+
+type s3CountingWriter struct {
+	writer io.Writer
+	n      int64
+}
+
+func (w *s3CountingWriter) Write(p []byte) (int, error) {
+	n, err := w.writer.Write(p)
+	w.n += int64(n)
+	return n, err
+}
+
+type s3GzipReadCloser struct {
+	io.Reader
+	gzip io.Closer
+	body io.Closer
+}
+
+func (r *s3GzipReadCloser) Close() error {
+	gzipErr := r.gzip.Close()
+	bodyErr := r.body.Close()
+	return errors.Join(gzipErr, bodyErr)
+}
+
+type s3OperationError struct {
+	op      string
+	key     string
+	err     error
+	secrets []string
+}
+
+func (e *s3OperationError) Error() string {
+	message := redactS3Secrets(e.err.Error(), e.secrets...)
+	return fmt.Sprintf("s3: %s %q: %s", e.op, e.key, message)
+}
+
+func (e *s3OperationError) Unwrap() error {
+	return e.err
+}
+
+func (o *ObjectStore) wrapError(op, key string, err error) error {
+	return &s3OperationError{op: op, key: key, err: err, secrets: o.secrets}
+}
+
+func redactS3Secrets(message string, secrets ...string) string {
+	for _, secret := range secrets {
+		if secret != "" {
+			message = strings.ReplaceAll(message, secret, "[REDACTED]")
+		}
+	}
+	return message
+}

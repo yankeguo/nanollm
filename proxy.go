@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"syscall"
 	"time"
@@ -343,6 +344,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 			rec.TTFBMs = max(1, bodyReader.first.Sub(sentAt).Milliseconds())
 		}
 		rec.ResponseJSON = encodeResponseBlob(body, sse)
+		rec.ResponseSize = bodyReader.size
 		rec.Error = "upstream status " + resp.Status
 		p.logCall(rec)
 		return fmt.Errorf("upstream status %s", resp.Status)
@@ -360,7 +362,8 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 	}
 	w.WriteHeader(resp.StatusCode)
 
-	buf := &capBuffer{max: maxMediumBlob}
+	buf := newCallLogSpool(maxInlineDetailBytes)
+	defer buf.remove()
 	var usage tokenUsage
 	var firstToken, completedAt time.Time
 	// streamError is an in-band error event (SSE `event: error` / data `error`,
@@ -379,7 +382,15 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 		usage, firstToken, completedAt, streamError, err = copyNDJSON(io.MultiWriter(fw, buf), bodyReader)
 	} else {
 		_, err = io.Copy(io.MultiWriter(w, buf), bodyReader)
-		usage = parseUsageJSON(buf.Bytes())
+	}
+	buf.finish()
+	if !sse && !ndjson {
+		if buf.path == "" {
+			usage = parseUsageJSON(buf.Bytes())
+		} else if file, openErr := os.Open(buf.path); openErr == nil {
+			usage = parseUsageJSONReader(file)
+			_ = file.Close()
+		}
 	}
 	if !bodyReader.first.IsZero() {
 		rec.TTFBMs = max(1, bodyReader.first.Sub(sentAt).Milliseconds())
@@ -399,7 +410,15 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 			rec.OutputSpeed = float64(usage.Output) / elapsed.Seconds()
 		}
 	}
-	rec.ResponseJSON = encodeResponseBlob(buf.Bytes(), sse || ndjson)
+	rec.ResponseSize = bodyReader.size
+	if buf.err != nil {
+		rec.ResponseLogError = buf.err.Error()
+	}
+	if buf.path != "" {
+		rec.ResponseFile = buf.path
+	} else {
+		rec.ResponseJSON = encodeResponseBlob(buf.Bytes(), sse || ndjson)
+	}
 	rec.InputTokens = usage.Input
 	rec.OutputTokens = usage.Output
 	rec.CacheTokens = usage.CacheRead
@@ -450,40 +469,18 @@ func (w flushWriter) Write(p []byte) (int, error) {
 type firstReadReader struct {
 	r     io.Reader
 	first time.Time
+	size  int64
 }
 
 func (f *firstReadReader) Read(p []byte) (int, error) {
 	n, err := f.r.Read(p)
-	if n > 0 && f.first.IsZero() {
-		f.first = time.Now()
+	if n > 0 {
+		f.size += int64(n)
+		if f.first.IsZero() {
+			f.first = time.Now()
+		}
 	}
 	return n, err
-}
-
-// capBuffer keeps at most max bytes for call-log blobs; extra writes succeed
-// so io.MultiWriter can still copy the rest of the upstream body to the client.
-type capBuffer struct {
-	b   bytes.Buffer
-	max int
-}
-
-func (c *capBuffer) Write(p []byte) (int, error) {
-	n := len(p)
-	if c.max <= 0 || c.b.Len() >= c.max {
-		return n, nil
-	}
-	left := c.max - c.b.Len()
-	if len(p) > left {
-		p = p[:left]
-	}
-	if _, err := c.b.Write(p); err != nil {
-		return 0, err
-	}
-	return n, nil
-}
-
-func (c *capBuffer) Bytes() []byte {
-	return c.b.Bytes()
 }
 
 func hopByHop(h http.Header) map[string]bool {

@@ -416,7 +416,7 @@ func TestUsageMetricSQLContract(t *testing.T) {
 	// The chart averages must only include measurable streaming samples. Assert
 	// the rendered statement (not just fragments) so a refactor cannot silently
 	// drop a condition.
-	require.Contains(t, usageSeriesSQL, "FROM llm_calls")
+	require.Contains(t, usageSeriesSQL, "FROM llm_call_index")
 	require.Contains(t, usageSeriesSQL, usageTTFTAvgSQL)
 	require.Contains(t, usageSeriesSQL, usageSpeedAvgSQL)
 	require.Contains(t, usageSeriesSQL, "output_tokens > 0")
@@ -487,15 +487,15 @@ func TestAdminTemplatesRender(t *testing.T) {
 	require.Contains(t, body, "Tokens by period")
 	require.Contains(t, body, "SSE/NDJSON rows with output tokens only")
 	require.Contains(t, body, "copy finished without error, with a protocol terminator, no in-band error event, and ≥10ms observation window")
-	require.Contains(t, body, "JSON and legacy rows are excluded")
+	require.Contains(t, body, "JSON and unclassified rows are excluded")
 
 	cf := parseAdminFilter(url.Values{"model": []string{"fast"}}, now, "calls")
 	cdata := adminNavData("calls", cf)
 	cdata["Kind"] = "calls"
 	cdata["FilterAction"] = "/calls"
 	cdata["Rows"] = []callListRow{
-		{ID: 7, Model: "fast", ResponseMode: responseModeSSE, TTFBMs: 200, FirstTokenMs: 350, OutputSpeed: 42.3, HasDetail: true},
-		{ID: 8, Model: "old"},
+		{ID: "01J4ZQ7K6N4W8F3R2T5Y8M9P0A", Model: "fast", ResponseMode: responseModeSSE, TTFBMs: 200, FirstTokenMs: 350, OutputSpeed: 42.3, HasDetail: true},
+		{ID: "01J4ZQ7K6N4W8F3R2T5Y8M9P0B", Model: "old"},
 	}
 	cdata["Total"] = int64(250)
 	cdata["Page"] = 2
@@ -512,9 +512,9 @@ func TestAdminTemplatesRender(t *testing.T) {
 	cbody := buf.String()
 	require.Contains(t, cbody, `name="model"`)
 	require.Contains(t, cbody, "all")
-	require.Contains(t, cbody, `/calls/7?model=fast&amp;page=2`)
+	require.Contains(t, cbody, `/calls/01J4ZQ7K6N4W8F3R2T5Y8M9P0A?model=fast&amp;page=2`)
 	require.Contains(t, cbody, "<td>sse</td>")
-	require.Contains(t, cbody, "<td>legacy</td>")
+	require.Contains(t, cbody, "<td></td>")
 	require.Contains(t, cbody, "200ms")
 	require.Contains(t, cbody, "350ms")
 	require.Contains(t, cbody, "42.3 tok/s")
@@ -527,7 +527,7 @@ func TestAdminTemplatesRender(t *testing.T) {
 
 	sha := strings.Repeat("a", 64)
 	ddata := adminNavData("calls", cf)
-	ddata["Call"] = LLMCall{ID: 7, Model: "fast", HTTPStatus: 200, ResponseMode: responseModeSSE, TTFBMs: 900, FirstTokenMs: 1200, OutputSpeed: 12.5}
+	ddata["Call"] = LLMCallIndex{ID: "01J4ZQ7K6N4W8F3R2T5Y8M9P0A", Model: "fast", HTTPStatus: 200, ResponseMode: responseModeSSE, TTFBMs: 900, FirstTokenMs: 1200, OutputSpeed: 12.5}
 	ddata["RequestPretty"] = `{"url":"<file:` + sha + `>"}`
 	ddata["ResponsePretty"] = ""
 	ddata["CallsURL"] = "/calls"
@@ -536,11 +536,12 @@ func TestAdminTemplatesRender(t *testing.T) {
 		MimeType: "image/png",
 		Size:     70,
 		Kind:     "image",
+		URL:      "https://s3.example.com/files/" + sha,
 	}}
 	buf.Reset()
 	require.NoError(t, adminTmpl.ExecuteTemplate(&buf, "detail.html", ddata))
 	dbody := buf.String()
-	require.Contains(t, dbody, `<img src="/files/`+sha+`"`)
+	require.Contains(t, dbody, `<img src="https://s3.example.com/files/`+sha+`"`)
 	require.Contains(t, dbody, "&lt;file:"+sha+"&gt;")
 	require.Contains(t, dbody, "Response mode")
 	require.Contains(t, dbody, ">sse</dd>")
@@ -549,19 +550,21 @@ func TestAdminTemplatesRender(t *testing.T) {
 	require.Contains(t, dbody, "12.5 tok/s")
 	require.NotContains(t, dbody, "Legacy value retained")
 
-	ddata["Call"] = LLMCall{ID: 8, Model: "old", OutputSpeed: 1234}
+	ddata["Call"] = LLMCallIndex{ID: "01J4ZQ7K6N4W8F3R2T5Y8M9P0B", Model: "old", OutputSpeed: 1234, S3Missing: true}
 	buf.Reset()
 	require.NoError(t, adminTmpl.ExecuteTemplate(&buf, "detail.html", ddata))
-	require.Contains(t, buf.String(), "Legacy value retained under pre-migration semantics")
+	require.Contains(t, buf.String(), "s3_missing")
 }
 
 func TestCallFileViews(t *testing.T) {
-	got := callFileViews([]LLMFile{{SHA256: strings.Repeat("a", 64), MimeType: "image/png", Size: 70}})
+	sha := strings.Repeat("a", 64)
+	got := callFileViews([]storedCallFile{{SHA256: sha, MimeType: "image/png", Size: 70}}, []string{"https://s3.example.com/files/" + sha})
 	require.Equal(t, []callFileView{{
-		SHA256:   strings.Repeat("a", 64),
+		SHA256:   sha,
 		MimeType: "image/png",
 		Size:     70,
 		Kind:     "image",
+		URL:      "https://s3.example.com/files/" + sha,
 	}}, got)
 }
 

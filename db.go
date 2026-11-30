@@ -1,91 +1,99 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
-	"sync"
+	"os"
+	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/oklog/ulid/v2"
 	gormmysql "gorm.io/driver/mysql"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
-const maxMediumBlob = 1<<24 - 1 // MEDIUMBLOB
+// maxInlineDetailBytes bounds in-memory extraction/coalescing; larger responses
+// spill to a temporary file and are uploaded in full.
+const maxInlineDetailBytes = 1<<24 - 1
 const maxErrorLen = 1024
+
+var ErrS3DetailDisabled = errors.New("s3 detail storage is not configured")
 
 type CallLogger interface {
 	Record(CallRecord)
 }
 
 type CallRecord struct {
-	Model          string
-	Provider       string
-	ProviderModel  string
-	APIKeyName     string
-	InputTokens    int64
-	OutputTokens   int64
-	CacheTokens    int64
-	UncachedTokens int64
-	ResponseMode   string
-	TTFBMs         int64
-	FirstTokenMs   int64
-	OutputSpeed    float64
-	HTTPStatus     int
-	Error          string
-	RequestJSON    []byte
-	ResponseJSON   []byte
+	Model            string
+	Provider         string
+	ProviderModel    string
+	APIKeyName       string
+	InputTokens      int64
+	OutputTokens     int64
+	CacheTokens      int64
+	UncachedTokens   int64
+	ResponseMode     string
+	TTFBMs           int64
+	FirstTokenMs     int64
+	OutputSpeed      float64
+	HTTPStatus       int
+	Error            string
+	RequestJSON      []byte
+	ResponseJSON     []byte
+	ResponseFile     string
+	ResponseSize     int64
+	ResponseLogError string
 }
 
-type LLMCall struct {
-	ID             uint64    `gorm:"column:id;type:bigint unsigned;primaryKey;autoIncrement"`
-	CreatedAt      time.Time `gorm:"column:created_at;type:datetime(3);not null;index"`
-	Model          string    `gorm:"column:model;type:varchar(255);not null;index"`
-	Provider       string    `gorm:"column:provider;type:varchar(255);not null;index"`
-	ProviderModel  string    `gorm:"column:provider_model;type:varchar(255);not null"`
-	APIKeyName     string    `gorm:"column:api_key_name;type:varchar(255);not null;index"`
-	InputTokens    int64     `gorm:"column:input_tokens;type:bigint;not null"`
-	OutputTokens   int64     `gorm:"column:output_tokens;type:bigint;not null"`
-	CacheTokens    int64     `gorm:"column:cache_tokens;type:bigint;not null"`
-	UncachedTokens int64     `gorm:"column:uncached_tokens;type:bigint;not null"`
-	ResponseMode   string    `gorm:"column:response_mode;type:varchar(16);not null;default:''"`
-	TTFBMs         int64     `gorm:"column:ttfb_ms;type:bigint;not null;default:0"`
-	FirstTokenMs   int64     `gorm:"column:first_token_ms;type:bigint;not null"`
-	OutputSpeed    float64   `gorm:"column:output_speed;type:double;not null"`
-	HTTPStatus     int       `gorm:"column:http_status;type:int;not null"`
-	Error          string    `gorm:"column:error;type:varchar(1024);not null"`
-	RequestJSON    []byte    `gorm:"column:request_json;type:mediumblob"`
-	ResponseJSON   []byte    `gorm:"column:response_json;type:mediumblob"`
+// LLMCallIndex is the complete MySQL call record. Detail JSON and attachment
+// bytes live only in S3; this table intentionally contains no blob columns.
+type LLMCallIndex struct {
+	ID             string    `json:"id" gorm:"column:id;type:char(26);primaryKey"`
+	CreatedAt      time.Time `json:"created_at" gorm:"column:created_at;type:datetime;not null;index"`
+	Model          string    `json:"model" gorm:"column:model;type:varchar(255);not null;index"`
+	Provider       string    `json:"provider" gorm:"column:provider;type:varchar(255);not null;index"`
+	ProviderModel  string    `json:"provider_model" gorm:"column:provider_model;type:varchar(255);not null"`
+	APIKeyName     string    `json:"api_key_name" gorm:"column:api_key_name;type:varchar(255);not null;index"`
+	InputTokens    int64     `json:"input_tokens" gorm:"column:input_tokens;type:bigint;not null"`
+	OutputTokens   int64     `json:"output_tokens" gorm:"column:output_tokens;type:bigint;not null"`
+	CacheTokens    int64     `json:"cache_tokens" gorm:"column:cache_tokens;type:bigint;not null"`
+	UncachedTokens int64     `json:"uncached_tokens" gorm:"column:uncached_tokens;type:bigint;not null"`
+	ResponseMode   string    `json:"response_mode" gorm:"column:response_mode;type:varchar(16);not null;default:''"`
+	TTFBMs         int64     `json:"ttfb_ms" gorm:"column:ttfb_ms;type:bigint;not null;default:0"`
+	FirstTokenMs   int64     `json:"first_token_ms" gorm:"column:first_token_ms;type:bigint;not null"`
+	OutputSpeed    float64   `json:"output_speed" gorm:"column:output_speed;type:double;not null"`
+	HTTPStatus     int       `json:"http_status" gorm:"column:http_status;type:int;not null"`
+	Error          string    `json:"error" gorm:"column:error;type:varchar(1024);not null"`
+	S3Prefix       string    `json:"s3_prefix" gorm:"column:s3_prefix;type:varchar(1024);not null"`
+	S3Missing      bool      `json:"s3_missing" gorm:"column:s3_missing;type:boolean;not null;default:false"`
+	RequestBytes   int64     `json:"request_bytes" gorm:"column:request_bytes;type:bigint;not null"`
+	ResponseBytes  int64     `json:"response_bytes" gorm:"column:response_bytes;type:bigint;not null"`
+	FileCount      int       `json:"file_count" gorm:"column:file_count;type:int;not null"`
 }
 
-func (LLMCall) TableName() string {
-	return "llm_calls"
+func (LLMCallIndex) TableName() string {
+	return "llm_call_index"
 }
 
-type LLMFile struct {
-	SHA256    string    `gorm:"column:sha256;type:varchar(64);primaryKey"`
-	MimeType  string    `gorm:"column:mime_type;type:varchar(128);not null"`
-	Size      int       `gorm:"column:size;type:int;not null"`
-	Data      []byte    `gorm:"column:data;type:mediumblob;not null"`
-	CreatedAt time.Time `gorm:"column:created_at;type:datetime(3);not null"`
-	VisitedAt time.Time `gorm:"column:visited_at;type:datetime(3);not null;index"`
-}
-
-func (LLMFile) TableName() string {
-	return "llm_files"
-}
-
-type LLMCallFile struct {
-	CallID uint64 `gorm:"column:call_id;type:bigint unsigned;primaryKey"`
-	SHA256 string `gorm:"column:sha256;type:varchar(64);primaryKey;index:idx_llm_call_files_sha256"`
-	Seq    int    `gorm:"column:seq;type:int;not null"`
-}
-
-func (LLMCallFile) TableName() string {
-	return "llm_call_files"
+// CallDetailStore is implemented by ObjectStore. Keeping the logger and admin
+// handlers against this small interface makes outage behavior testable without
+// requiring MySQL or a live S3 service in every unit test.
+type CallDetailStore interface {
+	Put(ctx context.Context, key, contentType string, body io.Reader, size int64) error
+	PutJSON(ctx context.Context, key string, body []byte) (storedBytes int64, err error)
+	PutJSONReader(ctx context.Context, key string, body io.Reader, size int64) (storedBytes int64, err error)
+	Get(ctx context.Context, key string) (io.ReadCloser, error)
+	PutFile(ctx context.Context, sha, mime string, body io.Reader, size int64) error
+	FileURL(ctx context.Context, sha string) (string, error)
 }
 
 func normalizeMySQLDSN(dsn string) (string, error) {
@@ -125,7 +133,9 @@ func openDB(cfg MySQLConfig) (*gorm.DB, func() error, error) {
 	sqlDB.SetMaxOpenConns(32)
 	sqlDB.SetMaxIdleConns(8)
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
-	if err := db.AutoMigrate(&LLMCall{}, &LLMFile{}, &LLMCallFile{}); err != nil {
+	// No legacy table is migrated or read. Operators can drop llm_calls,
+	// llm_files, and llm_call_files independently after deploying this version.
+	if err := db.AutoMigrate(&LLMCallIndex{}); err != nil {
 		_ = sqlDB.Close()
 		return nil, nil, err
 	}
@@ -133,39 +143,46 @@ func openDB(cfg MySQLConfig) (*gorm.DB, func() error, error) {
 }
 
 type gormCallLogger struct {
-	db      *gorm.DB
-	retain  time.Duration
-	pruning sync.Mutex
-	// sincePrune counts inserts since the last prune; pruneAsync only runs
-	// every pruneEveryN inserts to avoid one UPDATE per request.
-	sincePrune int
-	// pruneFn, if set, replaces prune (tests).
-	pruneFn func() error
+	db    *gorm.DB
+	store CallDetailStore
+	now   func() time.Time
 }
 
-const pruneEveryN = 50
+func newGormCallLogger(db *gorm.DB, store CallDetailStore) *gormCallLogger {
+	return &gormCallLogger{db: db, store: store, now: time.Now}
+}
 
-func newGormCallLogger(db *gorm.DB, retain time.Duration) *gormCallLogger {
-	return &gormCallLogger{db: db, retain: retain}
+type storedCallFile struct {
+	SHA256   string `json:"sha256"`
+	MimeType string `json:"mime_type"`
+	Size     int    `json:"size"`
+	Name     string `json:"name"`
+	Key      string `json:"key"`
+	FileKey  string `json:"file_key"`
+}
+
+type callMeta struct {
+	Call  LLMCallIndex     `json:"call"`
+	Files []storedCallFile `json:"files"`
+}
+
+func callObjectPrefix(createdAt time.Time, id string) string {
+	createdAt = createdAt.UTC()
+	return fmt.Sprintf("calls/%04d/%02d/%02d/%s", createdAt.Year(), createdAt.Month(), createdAt.Day(), id)
 }
 
 func (l *gormCallLogger) Record(rec CallRecord) {
 	if l == nil || l.db == nil {
 		return
 	}
-	req, resp := rec.RequestJSON, rec.ResponseJSON
-	var files []extractedFile
-	if l.retain > 0 {
-		var reqFiles, respFiles []extractedFile
-		if retainableBlob(req) {
-			req, reqFiles = extractFiles(req)
-		}
-		if retainableBlob(resp) {
-			resp, respFiles = extractFiles(resp)
-		}
-		files = mergeExtracted(reqFiles, respFiles)
+	now := l.now().UTC()
+	responseSize := rec.ResponseSize
+	if responseSize == 0 {
+		responseSize = int64(len(rec.ResponseJSON))
 	}
-	call := LLMCall{
+	call := LLMCallIndex{
+		ID:             ulid.MustNew(ulid.Timestamp(now), rand.Reader).String(),
+		CreatedAt:      now,
 		Model:          rec.Model,
 		Provider:       rec.Provider,
 		ProviderModel:  rec.ProviderModel,
@@ -180,130 +197,135 @@ func (l *gormCallLogger) Record(rec CallRecord) {
 		OutputSpeed:    rec.OutputSpeed,
 		HTTPStatus:     rec.HTTPStatus,
 		Error:          clipError(rec.Error),
-		RequestJSON:    clipBlob(req),
-		ResponseJSON:   clipBlob(resp),
+		RequestBytes:   int64(len(rec.RequestJSON)),
+		ResponseBytes:  responseSize,
 	}
-	if l.retain <= 0 {
-		call.RequestJSON = nil
-		call.ResponseJSON = nil
+	if l.store != nil {
+		call.S3Prefix = callObjectPrefix(now, call.ID)
 	}
+	// The index is deliberately committed first. Object storage must never be
+	// able to erase the queryable record of an upstream attempt.
 	if err := l.db.Create(&call).Error; err != nil {
-		log.Println("llm_calls insert:", err)
+		log.Println("llm_call_index insert:", err)
 		return
 	}
-	if err := l.storeFiles(call.ID, files); err != nil {
-		log.Println("llm_files insert:", err)
+	if l.store == nil {
+		return
 	}
-	go l.pruneAsync()
-}
 
-func (l *gormCallLogger) storeFiles(callID uint64, files []extractedFile) error {
-	if len(files) == 0 {
-		return nil
+	req, resp := rec.RequestJSON, rec.ResponseJSON
+	var reqFiles, respFiles []extractedFile
+	// Extraction still parses a complete JSON value. Very large transcripts are
+	// uploaded unchanged; Put/PutJSON themselves always stream to S3.
+	if retainableBlob(req) {
+		req, reqFiles = extractFiles(req)
 	}
-	now := time.Now().UTC()
-	rows := make([]LLMFile, len(files))
-	joins := make([]LLMCallFile, len(files))
-	for i, f := range files {
-		rows[i] = LLMFile{
-			SHA256:    f.SHA256,
-			MimeType:  f.MimeType,
-			Size:      len(f.Data),
-			Data:      f.Data,
-			CreatedAt: now,
-			VisitedAt: now,
+	if rec.ResponseFile == "" && retainableBlob(resp) {
+		resp, respFiles = extractFiles(resp)
+	}
+	files := mergeExtracted(reqFiles, respFiles)
+	call.FileCount = len(files)
+	if err := l.db.Model(&LLMCallIndex{}).Where("id = ?", call.ID).UpdateColumn("file_count", len(files)).Error; err != nil {
+		log.Println("llm_call_index file_count update:", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultS3RequestTimeout)
+	defer cancel()
+	if err := l.storeCall(ctx, &call, rec, req, resp, files); err != nil {
+		// Do not include SDK error text here: providers format errors differently
+		// and an error must never be a credential-logging side channel.
+		log.Printf("llm_call_index %s s3 write failed; marked s3_missing", call.ID)
+		if updateErr := l.db.Model(&LLMCallIndex{}).Where("id = ?", call.ID).UpdateColumn("s3_missing", true).Error; updateErr != nil {
+			log.Println("llm_call_index s3_missing update:", updateErr)
 		}
-		joins[i] = LLMCallFile{CallID: callID, SHA256: f.SHA256, Seq: i}
 	}
-	// Touch visited_at on reuse so prune's retain cutoff covers the window
-	// between this INSERT and the join row, without rewriting created_at.
-	if err := l.db.Clauses(clause.OnConflict{
-		DoUpdates: clause.Assignments(map[string]any{"visited_at": now}),
-	}).Create(&rows).Error; err != nil {
+}
+
+func (l *gormCallLogger) storeCall(ctx context.Context, call *LLMCallIndex, rec CallRecord, req, resp []byte, files []extractedFile) error {
+	if rec.ResponseLogError != "" {
+		return errors.New("response spool failed: " + rec.ResponseLogError)
+	}
+	stored := make([]storedCallFile, 0, len(files))
+	for i, f := range files {
+		if err := l.store.PutFile(ctx, f.SHA256, f.MimeType, bytes.NewReader(f.Data), int64(len(f.Data))); err != nil {
+			return err
+		}
+		name := fmt.Sprintf("%03d-%s-%s", i, f.SHA256, attachmentName(i, f.MimeType))
+		key := call.S3Prefix + "/files/" + name
+		stored = append(stored, storedCallFile{
+			SHA256: f.SHA256, MimeType: f.MimeType, Size: len(f.Data), Name: name,
+			Key: key, FileKey: "files/" + f.SHA256,
+		})
+	}
+	if len(req) > 0 {
+		if _, err := l.store.PutJSON(ctx, call.S3Prefix+"/request.json", req); err != nil {
+			return err
+		}
+	}
+	if rec.ResponseFile != "" {
+		if err := l.putResponseFile(ctx, call.S3Prefix+"/response.json", rec); err != nil {
+			return err
+		}
+	} else if len(resp) > 0 {
+		if _, err := l.store.PutJSON(ctx, call.S3Prefix+"/response.json", resp); err != nil {
+			return err
+		}
+	}
+	for i := range stored {
+		raw, err := json.Marshal(stored[i])
+		if err != nil {
+			return err
+		}
+		if _, err := l.store.PutJSON(ctx, stored[i].Key, raw); err != nil {
+			return err
+		}
+	}
+	// meta.json is written last and acts as the call-level manifest/commit mark.
+	raw, err := json.Marshal(callMeta{Call: *call, Files: stored})
+	if err != nil {
 		return err
 	}
-	return l.db.Create(&joins).Error
+	_, err = l.store.PutJSON(ctx, call.S3Prefix+"/meta.json", raw)
+	return err
 }
 
-func (l *gormCallLogger) pruneAsync() {
-	if !l.pruning.TryLock() {
-		return
-	}
-	l.sincePrune++
-	if l.sincePrune < pruneEveryN {
-		l.pruning.Unlock()
-		return
-	}
-	l.sincePrune = 0
-	defer l.pruning.Unlock()
-	if err := l.runPrune(); err != nil {
-		log.Println("llm_calls prune:", err)
-	}
-}
-
-func (l *gormCallLogger) runPrune() error {
-	if l.pruneFn != nil {
-		return l.pruneFn()
-	}
-	return l.prune()
-}
-
-func (l *gormCallLogger) prune() error {
-	cutoff, all := pruneFileScope(l.retain, time.Now())
-	q := l.db.Model(&LLMCall{}).Where("request_json IS NOT NULL OR response_json IS NOT NULL")
-	if !all {
-		q = q.Where("created_at < ?", cutoff)
-	}
-	if err := q.UpdateColumns(map[string]any{
-		"request_json":  gorm.Expr("NULL"),
-		"response_json": gorm.Expr("NULL"),
-	}).Error; err != nil {
+func (l *gormCallLogger) putResponseFile(ctx context.Context, key string, rec CallRecord) error {
+	file, err := os.Open(rec.ResponseFile)
+	if err != nil {
 		return err
 	}
-	return l.pruneFiles(cutoff, all)
-}
-
-// pruneFileScope says how blobs and files should be cleared during prune:
-// everything when retain is disabled, otherwise rows older than now-retain.
-func pruneFileScope(retain time.Duration, now time.Time) (cutoff time.Time, all bool) {
-	if retain <= 0 {
-		return time.Time{}, true
-	}
-	return now.UTC().Add(-retain), false
-}
-
-func (l *gormCallLogger) pruneFiles(cutoff time.Time, all bool) error {
-	q := l.db
-	if all {
-		q = q.Where("1 = 1")
-	} else {
-		q = q.Where("call_id IN (?)", l.db.Model(&LLMCall{}).Select("id").Where("created_at < ?", cutoff))
-	}
-	if err := q.Delete(&LLMCallFile{}).Error; err != nil {
+	if rec.ResponseMode != responseModeSSE && rec.ResponseMode != responseModeNDJSON {
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		_, err = l.store.PutJSONReader(ctx, key, file, info.Size())
 		return err
 	}
-	// Unreferenced files last visited inside the retain window are kept: a
-	// concurrent Record may have inserted (or touched visited_at) before
-	// writing llm_call_files. The same cutoff as blob prune makes that race
-	// harmless without a separate grace period.
-	fq := l.db.Where("sha256 NOT IN (?)", l.db.Model(&LLMCallFile{}).Select("sha256"))
-	if !all {
-		fq = fq.Where("visited_at < ?", cutoff)
+	size, err := measureJSONString(file)
+	if err != nil {
+		file.Close()
+		return err
 	}
-	return fq.Delete(&LLMFile{}).Error
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		file.Close()
+		return err
+	}
+	reader := newJSONStringReader(file)
+	defer reader.Close()
+	_, err = l.store.PutJSONReader(ctx, key, reader, size)
+	return err
 }
 
-// retainableBlob reports whether a detail JSON blob survives clipBlob; only
-// then is extracting files from it worthwhile.
-func retainableBlob(b []byte) bool {
-	return len(b) > 0 && len(b) <= maxMediumBlob
-}
-
-func clipBlob(b []byte) []byte {
-	if len(b) == 0 || len(b) > maxMediumBlob {
-		return nil
-	}
-	return b
+func attachmentName(seq int, mimeType string) string {
+	ext := map[string]string{
+		"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif",
+		"image/webp": ".webp", "image/avif": ".avif", "image/svg+xml": ".svg",
+		"audio/wav": ".wav", "audio/mpeg": ".mp3", "audio/ogg": ".ogg",
+		"video/mp4": ".mp4", "video/webm": ".webm", "application/pdf": ".pdf",
+	}[strings.ToLower(strings.TrimSpace(mimeType))]
+	return fmt.Sprintf("attachment-%02d%s", seq, ext)
 }
 
 func clipError(s string) string {
@@ -315,4 +337,8 @@ func clipError(s string) string {
 		s = s[:len(s)-1]
 	}
 	return s
+}
+
+func retainableBlob(b []byte) bool {
+	return len(b) > 0 && len(b) <= maxInlineDetailBytes
 }

@@ -11,8 +11,8 @@ import (
 
 // maxSSEScan caps an incomplete SSE line held for usage parsing. Responses
 // `response.completed` embeds the full output object on one data line, so this
-// matches the call-log MEDIUMBLOB cap rather than a 1MiB thinking-delta guess.
-var maxSSEScan = maxMediumBlob
+// matches the in-memory call-log spool threshold rather than a 1MiB thinking-delta guess.
+var maxSSEScan = maxInlineDetailBytes
 
 type tokenUsage struct {
 	Input         int64
@@ -211,6 +211,7 @@ type nestedUsage struct {
 }
 
 type usageEnvelope struct {
+	usageFields
 	Model    string       `json:"model"`
 	Usage    *usageFields `json:"usage"`
 	Message  *nestedUsage `json:"message"`
@@ -239,14 +240,25 @@ func parseUsageJSON(body []byte) tokenUsage {
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return tokenUsage{}
 	}
+	return resp.tokenUsage()
+}
+
+// parseUsageJSONReader decodes only usage-bearing fields, allowing a large
+// spooled JSON response to be inspected without reading the whole body.
+func parseUsageJSONReader(body io.Reader) tokenUsage {
+	var resp usageEnvelope
+	if err := json.NewDecoder(body).Decode(&resp); err != nil {
+		return tokenUsage{}
+	}
+	return resp.tokenUsage()
+}
+
+func (resp usageEnvelope) tokenUsage() tokenUsage {
 	var out tokenUsage
 	// Ollama /api/chat has no usage object: prompt_eval_count/eval_count sit
 	// flat at the top level. Other protocols leave these fields zero, so this
 	// merge is a no-op for them.
-	var flat usageFields
-	if err := json.Unmarshal(body, &flat); err == nil {
-		mergeUsage(&out, flat.asTokenUsage())
-	}
+	mergeUsage(&out, resp.usageFields.asTokenUsage())
 	// Anthropic-style {"type":"message_start","message":{"model":...,"usage":...}}
 	mergeNestedUsage(&out, resp.Message)
 	// OpenAI Responses SSE {"type":"response.completed","response":{"model":...,"usage":...}}

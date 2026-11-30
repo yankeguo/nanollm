@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"html/template"
+	"io"
 	"log"
 	"math"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/oklog/ulid/v2"
 	"gorm.io/gorm"
 )
 
@@ -45,9 +47,10 @@ type callFileView struct {
 	MimeType string
 	Size     int
 	Kind     string
+	URL      string
 }
 
-func callFileViews(files []LLMFile) []callFileView {
+func callFileViews(files []storedCallFile, urls []string) []callFileView {
 	out := make([]callFileView, len(files))
 	for i, f := range files {
 		out[i] = callFileView{
@@ -55,6 +58,9 @@ func callFileViews(files []LLMFile) []callFileView {
 			MimeType: f.MimeType,
 			Size:     f.Size,
 			Kind:     fileKind(f.MimeType),
+		}
+		if i < len(urls) {
+			out[i].URL = urls[i]
 		}
 	}
 	return out
@@ -232,13 +238,13 @@ func (s *Server) handleAdminCall(w http.ResponseWriter, r *http.Request) {
 	if !s.requireDB(w) {
 		return
 	}
-	id, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
-	if err != nil || id == 0 {
+	id := r.PathValue("id")
+	if _, err := ulid.ParseStrict(id); err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	var call LLMCall
-	if err := s.DB.First(&call, id).Error; err != nil {
+	var call LLMCallIndex
+	if err := s.DB.Where("id = ?", id).First(&call).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			http.NotFound(w, r)
 			return
@@ -247,61 +253,102 @@ func (s *Server) handleAdminCall(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "query failed", http.StatusInternalServerError)
 		return
 	}
+	if s.Store == nil || call.S3Prefix == "" {
+		http.Error(w, "s3_missing: detail storage is not configured", http.StatusNotFound)
+		return
+	}
+	var meta callMeta
+	rawMeta, err := readStoreObject(r, s.Store, call.S3Prefix+"/meta.json", maxAdminMetaBytes)
+	if err == nil {
+		err = json.Unmarshal(rawMeta, &meta)
+	}
+	if err != nil {
+		writeAdminStoreError(w, call.S3Prefix+"/meta.json", err)
+		return
+	}
+	var requestJSON, responseJSON []byte
+	if call.RequestBytes > 0 {
+		requestJSON, err = readStoreObject(r, s.Store, call.S3Prefix+"/request.json", maxRequestBody)
+		if err != nil {
+			writeAdminStoreError(w, call.S3Prefix+"/request.json", err)
+			return
+		}
+	}
+	if call.ResponseBytes > 0 {
+		responseJSON, err = readStoreObject(r, s.Store, call.S3Prefix+"/response.json", maxRequestBody)
+		if err != nil {
+			writeAdminStoreError(w, call.S3Prefix+"/response.json", err)
+			return
+		}
+	}
+	urls := make([]string, len(meta.Files))
+	for i, file := range meta.Files {
+		urls[i], err = s.Store.FileURL(r.Context(), file.SHA256)
+		if err != nil {
+			writeAdminStoreError(w, file.FileKey, err)
+			return
+		}
+	}
 	f := parseAdminFilter(r.URL.Query(), time.Now().UTC(), "calls")
 	page := clampAdminPage(r.URL.Query().Get("page"))
 	data := adminNavData("calls", f)
 	data["Filter"] = f
 	data["Kind"] = "calls"
 	data["Call"] = call
-	data["RequestPretty"] = prettyJSON(call.RequestJSON)
-	data["ResponsePretty"] = prettyJSON(call.ResponseJSON)
-	data["Files"] = callFileViews(s.listCallFiles(call.ID))
+	data["RequestPretty"] = prettyJSON(requestJSON)
+	data["ResponsePretty"] = prettyJSON(responseJSON)
+	data["Files"] = callFileViews(meta.Files, urls)
 	data["CallsURL"] = pagerURL(f, page)
 	s.renderAdmin(w, "detail.html", data)
 }
 
-func (s *Server) listCallFiles(callID uint64) []LLMFile {
-	var files []LLMFile
-	if err := s.DB.Model(&LLMFile{}).
-		Select("llm_files.sha256, llm_files.mime_type, llm_files.size").
-		Joins("JOIN llm_call_files ON llm_call_files.sha256 = llm_files.sha256").
-		Where("llm_call_files.call_id = ?", callID).
-		Order("llm_call_files.seq").
-		Find(&files).Error; err != nil {
-		log.Println("admin call files:", err)
-		return nil
+const maxAdminMetaBytes = 4 << 20
+
+var errAdminObjectTooLarge = errors.New("stored object exceeds admin read limit")
+
+func readStoreObject(r *http.Request, store CallDetailStore, key string, maxBytes int64) ([]byte, error) {
+	body, err := store.Get(r.Context(), key)
+	if err != nil {
+		return nil, err
 	}
-	return files
+	defer body.Close()
+	raw, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, errAdminObjectTooLarge
+	}
+	return raw, nil
+}
+
+func writeAdminStoreError(w http.ResponseWriter, key string, err error) {
+	if errors.Is(err, ErrS3Missing) || errors.Is(err, ErrS3DetailDisabled) {
+		http.Error(w, "s3_missing: "+key, http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, errAdminObjectTooLarge) {
+		http.Error(w, "stored object exceeds admin read limit", http.StatusRequestEntityTooLarge)
+		return
+	}
+	// SDK errors can contain signed URLs. Log only the key and never the raw
+	// provider error, credentials, or presigned query parameters.
+	log.Println("admin s3 read failed:", key)
+	http.Error(w, "object storage unavailable", http.StatusBadGateway)
 }
 
 func (s *Server) handleAdminFile(w http.ResponseWriter, r *http.Request) {
-	if !s.requireDB(w) {
-		return
-	}
 	sha := r.PathValue("sha")
-	if !validFileSHA256(sha) {
+	if !validFileSHA256(sha) || s.Store == nil {
 		http.NotFound(w, r)
 		return
 	}
-	var f LLMFile
-	if err := s.DB.Select("mime_type, data, created_at").Where("sha256 = ?", sha).First(&f).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			http.NotFound(w, r)
-			return
-		}
-		log.Println("admin file lookup:", err)
-		http.Error(w, "query failed", http.StatusInternalServerError)
+	url, err := s.Store.FileURL(r.Context(), sha)
+	if err != nil {
+		writeAdminStoreError(w, "files/"+sha, err)
 		return
 	}
-	h := w.Header()
-	if inlineFileMime(f.MimeType) {
-		h.Set("Content-Type", f.MimeType)
-	} else {
-		h.Set("Content-Type", "application/octet-stream")
-		h.Set("Content-Disposition", "attachment")
-	}
-	// ServeContent handles Range requests, which Safari requires for media.
-	http.ServeContent(w, r, "", f.CreatedAt, bytes.NewReader(f.Data))
+	http.Redirect(w, r, url, http.StatusFound)
 }
 
 func adminNavData(nav string, f adminFilter) map[string]any {

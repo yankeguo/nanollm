@@ -99,24 +99,6 @@ func fileKind(mime string) string {
 	}
 }
 
-// inlineFileMime reports whether a stored file may be served inline to the
-// admin browser. Stored MIME types come from client-controlled request
-// fields, so anything scriptable (text/html, image/svg+xml, ...) is forced
-// to download as octet-stream instead.
-func inlineFileMime(mime string) bool {
-	mime = strings.ToLower(strings.TrimSpace(mime))
-	if strings.HasPrefix(mime, "audio/") {
-		return true
-	}
-	switch mime {
-	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif",
-		"video/mp4", "video/webm", "video/ogg",
-		"application/pdf":
-		return true
-	}
-	return false
-}
-
 func extractFiles(body []byte) ([]byte, []extractedFile) {
 	if len(body) == 0 {
 		return body, nil
@@ -411,7 +393,7 @@ func decodeBase64Payload(s string) ([]byte, bool) {
 			return nil, false
 		}
 	}
-	if len(data) < minDecodedFileBytes || len(data) > maxMediumBlob {
+	if len(data) < minDecodedFileBytes || len(data) > maxInlineDetailBytes {
 		return nil, false
 	}
 	return data, true

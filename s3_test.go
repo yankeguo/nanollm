@@ -1,0 +1,504 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const testS3SHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+func testS3Config(endpoint string) S3Config {
+	return S3Config{
+		Endpoint:        endpoint,
+		PublicEndpoint:  endpoint,
+		Bucket:          "test-bucket",
+		Region:          "test-region-1",
+		AccessKeyID:     "test-access-key",
+		SecretAccessKey: "test-secret-access-key",
+		UsePathStyle:    true,
+	}
+}
+
+func TestObjectStoreConfig(t *testing.T) {
+	t.Run("disabled", func(t *testing.T) {
+		store, err := NewObjectStore(S3Config{})
+		require.NoError(t, err)
+		assert.Nil(t, store)
+		assert.Empty(t, store.PublicOrigin())
+	})
+
+	t.Run("defaults", func(t *testing.T) {
+		cfg := testS3Config("http://internal.example.com")
+		cfg.Region = ""
+		cfg.PresignTTL = 0
+		cfg.GzipThreshold = 0
+		cfg.Prefix = "/team//nanollm/"
+		store, err := NewObjectStore(cfg)
+		require.NoError(t, err)
+		require.NotNil(t, store)
+		assert.Equal(t, defaultS3Region, store.client.Options().Region)
+		assert.Equal(t, defaultS3PresignTTL, store.presignTTL)
+		assert.Zero(t, store.gzipThreshold)
+		assert.Equal(t, "team/nanollm", store.prefix)
+	})
+
+	tests := []struct {
+		name   string
+		mutate func(*S3Config)
+	}{
+		{name: "empty bucket", mutate: func(cfg *S3Config) { cfg.Bucket = " " }},
+		{name: "bucket slash", mutate: func(cfg *S3Config) { cfg.Bucket = "not/a-bucket" }},
+		{name: "access key without secret", mutate: func(cfg *S3Config) { cfg.SecretAccessKey = "" }},
+		{name: "secret without access key", mutate: func(cfg *S3Config) { cfg.AccessKeyID = "" }},
+		{name: "invalid endpoint", mutate: func(cfg *S3Config) { cfg.Endpoint = "://" }},
+		{name: "non HTTP endpoint", mutate: func(cfg *S3Config) { cfg.Endpoint = "ftp://internal.example.com" }},
+		{name: "endpoint userinfo", mutate: func(cfg *S3Config) { cfg.Endpoint = "http://user:password@internal.example.com" }},
+		{name: "endpoint query", mutate: func(cfg *S3Config) { cfg.Endpoint = "http://internal.example.com?a=b" }},
+		{name: "invalid public endpoint", mutate: func(cfg *S3Config) { cfg.PublicEndpoint = "public.example.com" }},
+		{name: "parent prefix", mutate: func(cfg *S3Config) { cfg.Prefix = "team/../other" }},
+		{name: "negative gzip threshold", mutate: func(cfg *S3Config) { cfg.GzipThreshold = -1 }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testS3Config("http://internal.example.com")
+			tt.mutate(&cfg)
+			store, err := NewObjectStore(cfg)
+			assert.Error(t, err)
+			assert.Nil(t, store)
+			if cfg.AccessKeyID != "" {
+				assert.NotContains(t, err.Error(), cfg.AccessKeyID)
+			}
+			if cfg.SecretAccessKey != "" {
+				assert.NotContains(t, err.Error(), cfg.SecretAccessKey)
+			}
+		})
+	}
+}
+
+func TestObjectStoreFileURLUsesPublicEndpoint(t *testing.T) {
+	for _, pathStyle := range []bool{true, false} {
+		for _, publicRead := range []bool{true, false} {
+			t.Run(fmt.Sprintf("pathStyle=%v/publicRead=%v", pathStyle, publicRead), func(t *testing.T) {
+				cfg := testS3Config("http://internal.example.com:9000/internal-base")
+				cfg.PublicEndpoint = "https://public.example.com:9443/public-base"
+				cfg.UsePathStyle = pathStyle
+				cfg.PublicRead = publicRead
+				cfg.Prefix = "/team//nanollm/"
+				store, err := NewObjectStore(cfg)
+				require.NoError(t, err)
+
+				rawURL, err := store.FileURL(context.Background(), testS3SHA)
+				require.NoError(t, err)
+				assert.NotContains(t, rawURL, "internal.example.com")
+				parsed, err := url.Parse(rawURL)
+				require.NoError(t, err)
+				assert.Equal(t, "https", parsed.Scheme)
+				assert.Equal(t, parsed.Scheme+"://"+parsed.Host, store.PublicOrigin())
+				if pathStyle {
+					assert.Equal(t, "public.example.com:9443", parsed.Host)
+					assert.Equal(t, "/public-base/test-bucket/team/nanollm/files/"+testS3SHA, parsed.Path)
+				} else {
+					assert.Equal(t, "test-bucket.public.example.com:9443", parsed.Host)
+					assert.Equal(t, "/public-base/team/nanollm/files/"+testS3SHA, parsed.Path)
+				}
+				if publicRead {
+					assert.Empty(t, parsed.RawQuery)
+				} else {
+					assert.Equal(t, "604800", parsed.Query().Get("X-Amz-Expires"))
+					assert.NotEmpty(t, parsed.Query().Get("X-Amz-Signature"))
+				}
+			})
+		}
+	}
+}
+
+func TestObjectStoreFileURLTTL(t *testing.T) {
+	cfg := testS3Config("http://internal.example.com")
+	cfg.PublicEndpoint = "https://public.example.com"
+	cfg.PresignTTL = time.Hour
+	store, err := NewObjectStore(cfg)
+	require.NoError(t, err)
+	rawURL, err := store.FileURL(context.Background(), testS3SHA)
+	require.NoError(t, err)
+	parsed, err := url.Parse(rawURL)
+	require.NoError(t, err)
+	assert.Equal(t, "3600", parsed.Query().Get("X-Amz-Expires"))
+}
+
+func TestObjectStoreFileURLRejectsInternalPresignHost(t *testing.T) {
+	cfg := testS3Config("http://internal.example.com:9000")
+	cfg.PublicEndpoint = "https://public.example.com:9443"
+	store, err := NewObjectStore(cfg)
+	require.NoError(t, err)
+
+	// Negative control: accidentally using the data client for signing must not
+	// silently return an unreachable or internally addressed URL.
+	store.presign = s3.NewPresignClient(store.client)
+	rawURL, err := store.FileURL(context.Background(), testS3SHA)
+	require.Error(t, err)
+	assert.Empty(t, rawURL)
+	assert.Contains(t, err.Error(), "public endpoint host")
+	assert.NotContains(t, err.Error(), cfg.AccessKeyID)
+	assert.NotContains(t, err.Error(), cfg.SecretAccessKey)
+}
+
+func TestObjectStorePublicURLIPv4UsesPathStyle(t *testing.T) {
+	cfg := testS3Config("http://127.0.0.1:9000")
+	cfg.UsePathStyle = false
+	cfg.PublicRead = true
+	store, err := NewObjectStore(cfg)
+	require.NoError(t, err)
+	rawURL, err := store.FileURL(context.Background(), testS3SHA)
+	require.NoError(t, err)
+	parsed, err := url.Parse(rawURL)
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1:9000", parsed.Host)
+	assert.Equal(t, "/test-bucket/files/"+testS3SHA, parsed.Path)
+}
+
+func TestObjectStorePutJSONAndGet(t *testing.T) {
+	backend := newTestS3Backend("test-bucket")
+	server := httptest.NewServer(backend)
+	defer server.Close()
+	cfg := testS3Config(server.URL)
+	cfg.Prefix = "/team//nanollm/"
+	cfg.GzipThreshold = 128
+	store, err := NewObjectStore(cfg)
+	require.NoError(t, err)
+
+	body := bytes.Repeat([]byte(`{"message":"a repetitive call detail"}`), 100)
+	storedBytes, err := store.PutJSON(context.Background(), "/calls//42/./response.json", body)
+	require.NoError(t, err)
+	assert.Positive(t, storedBytes)
+	assert.Less(t, storedBytes, int64(len(body)))
+
+	object := backend.object(t, "team/nanollm/calls/42/response.json")
+	assert.Equal(t, "application/json", object.contentType)
+	assert.Equal(t, "gzip", object.contentEncoding)
+	assert.Equal(t, storedBytes, int64(len(object.body)))
+	assert.False(t, object.streamed, "one-pass gzip is measured on disk for S3 providers requiring Content-Length")
+	gzipReader, err := gzip.NewReader(bytes.NewReader(object.body))
+	require.NoError(t, err)
+	uncompressed, err := io.ReadAll(gzipReader)
+	require.NoError(t, err)
+	require.NoError(t, gzipReader.Close())
+	assert.Equal(t, body, uncompressed)
+
+	reader, err := store.Get(context.Background(), "calls/42/response.json")
+	require.NoError(t, err)
+	got, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+	assert.Equal(t, body, got)
+}
+
+func TestObjectStorePutJSONBelowThreshold(t *testing.T) {
+	backend := newTestS3Backend("test-bucket")
+	server := httptest.NewServer(backend)
+	defer server.Close()
+	cfg := testS3Config(server.URL)
+	cfg.GzipThreshold = 1024
+	store, err := NewObjectStore(cfg)
+	require.NoError(t, err)
+
+	body := []byte(`{"ok":true}`)
+	storedBytes, err := store.PutJSON(context.Background(), "calls/1/request.json", body)
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(body)), storedBytes)
+	object := backend.object(t, "calls/1/request.json")
+	assert.Equal(t, body, object.body)
+	assert.Empty(t, object.contentEncoding)
+	assert.False(t, object.streamed)
+
+	reader, err := store.Get(context.Background(), "calls/1/request.json")
+	require.NoError(t, err)
+	got, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+	assert.Equal(t, body, got)
+}
+
+func TestObjectStorePutJSONReaderUnknownLengthHonorsThreshold(t *testing.T) {
+	backend := newTestS3Backend("test-bucket")
+	server := httptest.NewServer(backend)
+	defer server.Close()
+	cfg := testS3Config(server.URL)
+	cfg.GzipThreshold = 128
+	store, err := NewObjectStore(cfg)
+	require.NoError(t, err)
+
+	small := []byte(`{"ok":true}`)
+	storedBytes, err := store.PutJSONReader(context.Background(), "calls/small.json", io.LimitReader(bytes.NewReader(small), int64(len(small))), -1)
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(small)), storedBytes)
+	assert.Empty(t, backend.object(t, "calls/small.json").contentEncoding)
+
+	large := bytes.Repeat([]byte(`{"message":"repeat"}`), 20)
+	storedBytes, err = store.PutJSONReader(context.Background(), "calls/large.json", io.LimitReader(bytes.NewReader(large), int64(len(large))), -1)
+	require.NoError(t, err)
+	assert.Positive(t, storedBytes)
+	object := backend.object(t, "calls/large.json")
+	assert.Equal(t, "gzip", object.contentEncoding)
+	reader, err := store.Get(context.Background(), "calls/large.json")
+	require.NoError(t, err)
+	got, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+	assert.Equal(t, large, got)
+}
+
+func TestObjectStorePutLargeOnePassStream(t *testing.T) {
+	backend := newTestS3Backend("test-bucket")
+	server := httptest.NewServer(backend)
+	defer server.Close()
+	store, err := NewObjectStore(testS3Config(server.URL))
+	require.NoError(t, err)
+
+	body := bytes.Repeat([]byte("0123456789abcdef"), (8<<20)/16+1)
+	// Hide both the concrete bytes.Reader and its length from Put: the SDK sees
+	// only a one-pass stream and must not buffer or seek it.
+	bodyReader := io.LimitReader(bytes.NewReader(body), int64(len(body)))
+	require.NoError(t, store.Put(context.Background(), "calls/large/request.bin", "application/octet-stream", bodyReader, -1))
+	object := backend.object(t, "calls/large/request.bin")
+	assert.False(t, object.streamed, "the one-pass source is spooled and uploaded with Content-Length")
+	assert.GreaterOrEqual(t, len(object.body), 8<<20)
+	assert.Equal(t, body, object.body)
+}
+
+func TestObjectStorePutFileDeduplicates(t *testing.T) {
+	backend := newTestS3Backend("test-bucket")
+	server := httptest.NewServer(backend)
+	defer server.Close()
+	store, err := NewObjectStore(testS3Config(server.URL))
+	require.NoError(t, err)
+
+	body := []byte("a content-addressed attachment")
+	sha := fmt.Sprintf("%x", sha256.Sum256(body))
+	require.NoError(t, store.PutFile(context.Background(), sha, "image/png", bytes.NewReader(body), int64(len(body))))
+	require.NoError(t, store.PutFile(context.Background(), sha, "image/png", bytes.NewReader(body), int64(len(body))))
+	assert.Equal(t, 1, backend.methodCount("PUT"))
+	assert.Equal(t, 2, backend.methodCount("HEAD"))
+	object := backend.object(t, "files/"+sha)
+	assert.Equal(t, body, object.body)
+	assert.Equal(t, "image/png", object.contentType)
+}
+
+func TestObjectStoreGetMissing(t *testing.T) {
+	backend := newTestS3Backend("test-bucket")
+	server := httptest.NewServer(backend)
+	defer server.Close()
+	store, err := NewObjectStore(testS3Config(server.URL))
+	require.NoError(t, err)
+
+	reader, err := store.Get(context.Background(), "calls/missing/response.json")
+	assert.Nil(t, reader)
+	require.ErrorIs(t, err, ErrS3Missing)
+}
+
+func TestObjectStoreRejectsParentKeys(t *testing.T) {
+	store, err := NewObjectStore(testS3Config("http://internal.example.com"))
+	require.NoError(t, err)
+	assert.Error(t, store.Put(context.Background(), "../escape", "text/plain", strings.NewReader("x"), 1))
+	reader, err := store.Get(context.Background(), "calls/../../escape")
+	assert.Nil(t, reader)
+	assert.Error(t, err)
+	assert.Error(t, store.PutFile(context.Background(), "invalid", "text/plain", strings.NewReader("x"), 1))
+	_, err = store.FileURL(context.Background(), "../escape")
+	assert.Error(t, err)
+}
+
+func TestObjectStoreErrorsRedactCredentials(t *testing.T) {
+	cfg := testS3Config("")
+	cfg.AccessKeyID = "visible-access-key"
+	cfg.SecretAccessKey = "visible-secret-key"
+	backend := newTestS3Backend("test-bucket")
+	backend.failPutMessage = "failed for visible-access-key and visible-secret-key"
+	server := httptest.NewServer(backend)
+	defer server.Close()
+	cfg.Endpoint = server.URL
+	cfg.PublicEndpoint = server.URL
+	store, err := NewObjectStore(cfg)
+	require.NoError(t, err)
+
+	err = store.Put(context.Background(), "calls/1/request.json", "application/json", strings.NewReader("{}"), 2)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), cfg.AccessKeyID)
+	assert.NotContains(t, err.Error(), cfg.SecretAccessKey)
+	assert.Contains(t, err.Error(), "[REDACTED]")
+}
+
+type testS3Object struct {
+	body            []byte
+	contentType     string
+	contentEncoding string
+	streamed        bool
+}
+
+type testS3Backend struct {
+	bucket         string
+	mu             sync.Mutex
+	objects        map[string]testS3Object
+	counts         map[string]int
+	failPutMessage string
+}
+
+func newTestS3Backend(bucket string) *testS3Backend {
+	return &testS3Backend{
+		bucket:  bucket,
+		objects: make(map[string]testS3Object),
+		counts:  make(map[string]int),
+	}
+}
+
+func (b *testS3Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b.mu.Lock()
+	b.counts[r.Method]++
+	b.mu.Unlock()
+	prefix := "/" + b.bucket + "/"
+	if !strings.HasPrefix(r.URL.Path, prefix) {
+		http.Error(w, "unexpected path", http.StatusNotFound)
+		return
+	}
+	key := strings.TrimPrefix(r.URL.Path, prefix)
+	switch r.Method {
+	case http.MethodHead:
+		b.mu.Lock()
+		_, ok := b.objects[key]
+		b.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("ETag", `"test-etag"`)
+		w.WriteHeader(http.StatusOK)
+	case http.MethodPut:
+		b.mu.Lock()
+		failMessage := b.failPutMessage
+		b.mu.Unlock()
+		if failMessage != "" {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprintf(w, `<Error><Code>InvalidRequest</Code><Message>%s</Message></Error>`, failMessage)
+			return
+		}
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		body := rawBody
+		if strings.Contains(strings.ToLower(r.Header.Get("Content-Encoding")), "aws-chunked") {
+			body, err = decodeTestAWSChunked(rawBody)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		encodings := strings.Split(r.Header.Get("Content-Encoding"), ",")
+		kept := encodings[:0]
+		for _, encoding := range encodings {
+			encoding = strings.TrimSpace(encoding)
+			if encoding != "" && !strings.EqualFold(encoding, "aws-chunked") {
+				kept = append(kept, encoding)
+			}
+		}
+		b.mu.Lock()
+		b.objects[key] = testS3Object{
+			body:            body,
+			contentType:     r.Header.Get("Content-Type"),
+			contentEncoding: strings.Join(kept, ","),
+			streamed:        r.ContentLength < 0,
+		}
+		b.mu.Unlock()
+		w.Header().Set("ETag", `"test-etag"`)
+		w.WriteHeader(http.StatusOK)
+	case http.MethodGet:
+		b.mu.Lock()
+		object, ok := b.objects[key]
+		b.mu.Unlock()
+		if !ok {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>`)
+			return
+		}
+		w.Header().Set("Content-Type", object.contentType)
+		if object.contentEncoding != "" {
+			w.Header().Set("Content-Encoding", object.contentEncoding)
+		}
+		w.Header().Set("ETag", `"test-etag"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(object.body)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (b *testS3Backend) object(t *testing.T, key string) testS3Object {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	object, ok := b.objects[key]
+	require.True(t, ok, "object %q was not stored", key)
+	return object
+}
+
+func (b *testS3Backend) methodCount(method string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.counts[method]
+}
+
+func decodeTestAWSChunked(body []byte) ([]byte, error) {
+	reader := bufio.NewReader(bytes.NewReader(body))
+	var decoded bytes.Buffer
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		sizeText := strings.TrimSpace(strings.SplitN(line, ";", 2)[0])
+		size, err := strconv.ParseUint(sizeText, 16, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid aws-chunked size %q: %w", sizeText, err)
+		}
+		if size == 0 {
+			for {
+				line, err = reader.ReadString('\n')
+				if err != nil {
+					return nil, err
+				}
+				if strings.TrimSpace(line) == "" {
+					return decoded.Bytes(), nil
+				}
+			}
+		}
+		if _, err := io.CopyN(&decoded, reader, int64(size)); err != nil {
+			return nil, err
+		}
+		crlf := make([]byte, 2)
+		if _, err := io.ReadFull(reader, crlf); err != nil {
+			return nil, err
+		}
+		if string(crlf) != "\r\n" {
+			return nil, fmt.Errorf("invalid aws-chunked terminator %q", crlf)
+		}
+	}
+}
