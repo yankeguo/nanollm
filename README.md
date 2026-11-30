@@ -20,7 +20,7 @@ Providers for a model are tried **in order**, but only those whose `protocols` l
 - Failover only on dial/DNS/TLS failure or HTTP 502/503/504
 - Every upstream attempt (including failures) is indexed in slim MySQL `llm_call_index` rows
 - Optional S3-compatible storage for request/response details and content-addressed attachments; without S3, the proxy remains available in index-only mode
-- Preact admin UI at the root (cookie login): `/usage` for charts, `/calls` (default 30 days, keyset Previous/Next) for indexes and on-demand S3 detail viewing, with direct browser reads of archived bodies by default
+- Preact admin UI at the root (cookie login): `/usage` for charts, `/calls` (default 7 days, keyset Previous/Next) for indexes and on-demand S3 detail viewing, with direct browser reads of archived bodies by default
 
 ## Quick start
 
@@ -254,7 +254,7 @@ This keeps prefix / prompt cache on the first healthy provider.
 | `POST` | `/api.typesafe.ai/v1/systemone` | yes | TypeSafe System One; only associations that list `typesafe_systemone` |
 | `GET` | `/` | no | 302 redirect to `/usage` |
 | `GET` | `/usage` | cookie | Usage tables and Chart.js graphs from `llm_call_index`; `Accept: application/json` returns the same `PageData` used by the HTML shell |
-| `GET` | `/calls` | cookie | Defaults to the last **30 days**; keyset **Previous/Next** pagination over the slim index, with `Accept: application/json` partial navigation |
+| `GET` | `/calls` | cookie | Defaults to the last **7 days**; keyset **Previous/Next** pagination over the slim index, with `Accept: application/json` partial navigation |
 | `GET` | `/calls/{id}` | cookie | Reads only `meta.json`; returns metadata plus request/response/attachment URLs, never the request/response body bytes |
 | `GET` | `/calls/{id}/request` | cookie | Opt-in `s3.detail_proxy` streaming request-body route at the root path; 404 when the proxy is disabled |
 | `GET` | `/calls/{id}/response` | cookie | Opt-in `s3.detail_proxy` streaming response-body route at the root path; 404 when the proxy is disabled |
@@ -266,7 +266,7 @@ This keeps prefix / prompt cache on the first healthy provider.
 ### Admin rendering and partial navigation
 
 > [!IMPORTANT]
-> **Calls pagination is deliberately keyset-based:** the default window is the rolling last **30 days**, and the UI offers only **Previous/Next**. It does not run a total `COUNT`, show a total row/page count, or provide arbitrary numeric page jumps.
+> **Calls pagination is deliberately keyset-based:** the default window is the rolling last **7 days**, and the UI offers only **Previous/Next**. It does not run a total `COUNT`, show a total row/page count, or provide arbitrary numeric page jumps.
 
 The Go template renders only `web/view/app.html`: the HTML skeleton, an initially empty `#app` mount point, and inert `<script type="application/json" id="nanollm-data">` initial `PageData`. Per-page Preact entries `login`, `calls`, `usage`, and `detail` **client-render (CSR)** that data into the empty mount point; there is no server-rendered page markup to hydrate. Pages and reusable views live in `web/src/pages/` and `web/src/components/`. Normal browser navigations receive this shell, while requests with `Accept: application/json` receive the same page data without HTML. Because the shell embeds `PageData`, its HTML byte size is data-dependent; a fixture's HTML byte count is not a universal size limit.
 

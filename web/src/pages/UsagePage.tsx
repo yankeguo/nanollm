@@ -1,7 +1,7 @@
 import type { PageData, UsageTotals } from "../types";
 import { usePageData, type Fetch } from "../lib/data";
 import { AdminShell, PageError } from "../components/Nav";
-import { Filters, filterURL } from "../components/Filters";
+import { Filters, WindowFilter, filterURL } from "../components/Filters";
 import { UsageCharts } from "../components/UsageCharts";
 import { EmptyState, PageHeading, Skeleton } from "../components/States";
 import { formatMs, formatNum } from "../lib/format";
@@ -55,7 +55,7 @@ export function UsagePage({ initial, fetchImpl }: { initial: PageData; fetchImpl
   const empty = !loading && data.totals?.calls === 0;
   return (
     <AdminShell title={data.title} nav="usage" usageURL={data.usage_url} callsURL={data.calls_url}>
-      <PageHeading eyebrow="Observability" title="Usage overview" description="Understand request volume, token consumption, cache efficiency, and streaming responsiveness across the selected window." />
+      <PageHeading eyebrow="Observability" title="Usage overview" description="Understand request volume, token consumption, cache efficiency, and streaming responsiveness across the selected window." actions={filter && <WindowFilter key={filterURL(filter)} filter={filter} onNavigate={navigate} />} />
       <PageError message={error} />
       {filter && <Filters key={filterURL(filter)} filter={filter} onNavigate={navigate} />}
       <div aria-busy={loading}>

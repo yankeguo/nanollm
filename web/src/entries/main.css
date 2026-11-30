@@ -281,14 +281,27 @@ body {
   }
 
   .tbl-scroll {
-    @apply max-h-[72vh] overflow-auto rounded-lg border border-edge;
-    scrollbar-gutter: stable;
+    @apply overflow-x-auto overflow-y-hidden rounded-lg border border-edge;
   }
   .tbl {
     @apply w-full border-collapse text-sm;
   }
   .tbl thead th {
-    @apply sticky top-0 z-[1] border-b border-edge bg-surface-raised px-4 py-3 text-left text-xs font-semibold tracking-wide whitespace-nowrap text-fg-subtle;
+    @apply sticky top-[63px] z-[1] border-b border-edge bg-surface-raised px-4 py-3 text-left text-xs font-semibold tracking-wide whitespace-nowrap text-fg-subtle;
+  }
+  /* Wide tables stick to the viewport; narrower layouts prioritize horizontal scrolling. */
+  @media (min-width: 82rem) {
+    .tbl-scroll {
+      @apply overflow-x-clip overflow-y-visible;
+    }
+  }
+  @media (max-width: 81.999rem) {
+    .tbl-scroll {
+      contain: layout;
+    }
+    .tbl thead th {
+      position: static;
+    }
   }
   .tbl tbody td,
   .tbl tbody th {
@@ -319,25 +332,26 @@ body {
   }
 
   .inbar {
-    @apply mt-1.5 flex h-1.5 w-20 overflow-hidden rounded-full bg-info-soft;
+    @apply mt-1.5 flex h-2 w-24 overflow-hidden rounded-full bg-surface-inset;
   }
   .inbar i {
-    @apply block h-full bg-warning;
+    @apply block h-full bg-violet;
   }
   .tokenbar {
-    @apply flex h-2 w-full min-w-32 overflow-hidden rounded-full bg-surface-inset;
+    @apply flex h-3 w-full min-w-32 gap-px overflow-hidden rounded-full bg-surface-inset;
   }
   .tokenbar-cache {
-    @apply h-full bg-warning;
+    @apply h-full bg-violet;
   }
   .tokenbar-input {
-    @apply h-full bg-info;
+    @apply h-full bg-accent;
   }
   .tokenbar-output {
     @apply h-full bg-success;
   }
   .sub {
     @apply mt-1 text-xs text-fg-subtle;
+    font-variant-numeric: tabular-nums;
   }
   .dir {
     @apply px-1 text-xs text-fg-subtle;

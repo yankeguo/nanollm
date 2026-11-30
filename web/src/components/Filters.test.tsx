@@ -1,6 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import "../test/dom";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { render } from "preact";
+import { act } from "preact/test-utils";
 import { testFilter } from "../test/fixtures";
-import { filterURL } from "./Filters";
+import { WindowFilter, filterURL } from "./Filters";
 
 describe("filterURL timezone round trips", () => {
   test("switching from custom to a preset keeps the explicit non-UTC zone and drops custom endpoints", () => {
@@ -44,7 +47,7 @@ describe("filterURL timezone round trips", () => {
       },
       {
         name: "calls default preset keeps non-UTC",
-        filter: { ...testFilter, range: "30d", tz: "America/New_York", tz_explicit: true },
+        filter: { ...testFilter, range: "7d", tz: "America/New_York", tz_explicit: true },
         range: null,
         tz: "America/New_York",
       },
@@ -73,5 +76,91 @@ describe("filterURL timezone round trips", () => {
       expect(url.searchParams.get("range"), item.name).toBe(item.range);
       expect(url.searchParams.get("tz"), item.name).toBe(item.tz);
     }
+  });
+});
+
+describe("WindowFilter segmented control", () => {
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => render(null, container));
+    container.remove();
+  });
+
+  const mount = async (navigate: (url: string) => void, range = "7d", action: "/usage" | "/calls" = "/usage") => {
+    const filter = { ...testFilter, action, range, range_options: ["all", "24h", "7d", "30d", "90d", "custom"] };
+    await act(async () => render(<WindowFilter filter={filter} onNavigate={navigate} />, container));
+  };
+
+  test("the shared 7d default has no active count or Reset button on either page", async () => {
+    const navigate = mock(() => undefined);
+    for (const action of ["/usage", "/calls"] as const) {
+      await mount(navigate, "7d", action);
+      expect(container.querySelector(".filter-chip")).toBeNull();
+      expect(Array.from(container.querySelectorAll("button")).some((button) => button.textContent?.includes("Reset"))).toBe(false);
+    }
+    await mount(navigate, "30d", "/calls");
+    expect(container.querySelector(".filter-chip")?.textContent).toBe("1 active");
+    expect(Array.from(container.querySelectorAll("button")).some((button) => button.textContent?.includes("Reset"))).toBe(true);
+  });
+
+  test("renders an accessible radio group and navigates on preset selection", async () => {
+    const navigate = mock(() => undefined);
+    await mount(navigate);
+    const group = container.querySelector("[role='radiogroup'][aria-label='Time range']");
+    expect(group).not.toBeNull();
+    const radios = container.querySelectorAll<HTMLButtonElement>("[role='radio']");
+    expect(radios).toHaveLength(6);
+    expect(container.querySelector("button[role='radio'][aria-checked='true']")?.textContent).toBe("7d");
+    expect(Array.from(radios).filter((radio) => radio.tabIndex === 0)).toHaveLength(1);
+
+    const thirty = Array.from(radios).find((radio) => radio.textContent === "30d")!;
+    await act(async () => thirty.click());
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledWith("/usage?range=30d");
+    expect(thirty.getAttribute("aria-checked")).toBe("true");
+    expect(container.querySelectorAll("[aria-checked='true']")).toHaveLength(1);
+  });
+
+  test("custom selection reveals datetime and timezone fields without navigating", async () => {
+    const navigate = mock(() => undefined);
+    await mount(navigate);
+    expect(container.querySelector("form.rangefilter")).toBeNull();
+    const custom = Array.from(container.querySelectorAll<HTMLButtonElement>("[role='radio']")).find((radio) => radio.textContent === "Custom")!;
+    await act(async () => custom.click());
+    expect(custom.getAttribute("aria-checked")).toBe("true");
+    expect(container.querySelector("form.rangefilter[aria-label='Custom time range']")).not.toBeNull();
+    expect(container.querySelector("input[type='datetime-local'][aria-label='From']")).not.toBeNull();
+    expect(container.querySelector("input[type='datetime-local'][aria-label='To']")).not.toBeNull();
+    expect(container.querySelector("select[aria-label='Timezone']")).not.toBeNull();
+    expect(container.querySelector("button[type='submit']")?.textContent).toContain("Apply");
+    expect(navigate).toHaveBeenCalledTimes(0);
+  });
+
+  test("arrow, Home, and End keys move and select radio options", async () => {
+    const navigate = mock(() => undefined);
+    await mount(navigate);
+    const seven = Array.from(container.querySelectorAll<HTMLButtonElement>("[role='radio']")).find((radio) => radio.textContent === "7d")!;
+    await act(async () => {
+      seven.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    });
+    expect(navigate).toHaveBeenLastCalledWith("/usage?range=30d");
+    expect(document.activeElement?.textContent).toBe("30d");
+    await act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement?.textContent).toBe("Custom");
+    expect(container.querySelector("form.rangefilter")).not.toBeNull();
+    expect(navigate).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement?.textContent).toBe("All");
+    expect(navigate).toHaveBeenLastCalledWith("/usage?range=all");
   });
 });

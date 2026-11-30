@@ -457,7 +457,7 @@ func TestParseAdminFilterCustom(t *testing.T) {
 	q.Set("from", "not-a-time")
 	q.Set("to", to.Format(time.RFC3339))
 	f = parseAdminFilter(q, now, "calls")
-	require.Equal(t, "30d", f.Range)
+	require.Equal(t, "7d", f.Range)
 	require.True(t, f.Bounded)
 
 	q = url.Values{"range": []string{"custom"}, "from": []string{"2026-08-01T00:00"}, "to": []string{"2026-08-02T00:00"}}
@@ -477,12 +477,12 @@ func TestParseAdminFilterCustom(t *testing.T) {
 	require.Equal(t, time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC), f.From)
 }
 
-func TestParseAdminFilterCallsDefault30Days(t *testing.T) {
+func TestParseAdminFilterCallsDefault7Days(t *testing.T) {
 	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
 	f := parseAdminFilter(url.Values{}, now, "calls")
-	require.Equal(t, "30d", f.Range)
+	require.Equal(t, "7d", f.Range)
 	require.True(t, f.Bounded)
-	require.Equal(t, now.Add(-30*24*time.Hour), f.From)
+	require.Equal(t, now.Add(-7*24*time.Hour), f.From)
 	require.Equal(t, now, f.To)
 
 	f = parseAdminFilter(url.Values{"range": []string{"7d"}, "api_key": []string{"alice"}}, now, "calls")
@@ -554,19 +554,71 @@ func TestAdminFilterCrossLinks(t *testing.T) {
 	require.Contains(t, usage, "range=30d")
 	require.Contains(t, usage, "model=fast")
 	require.NotContains(t, usage, "page=")
-	require.NotContains(t, calls, "range=", "the Calls 30-day default stays canonical in URLs")
+	require.Contains(t, calls, "range=30d", "non-default windows remain explicit across both pages")
 	require.Contains(t, calls, "model=fast")
 	require.NotContains(t, calls, "page=")
 	require.NotContains(t, calls, "bucket=")
 
 	fromCalls := parseAdminFilter(url.Values{"model": []string{"fast"}}, now, "calls")
-	require.Equal(t, "30d", fromCalls.Range)
+	require.Equal(t, "7d", fromCalls.Range)
 	usageFromCalls := fromCalls.forUsage().path("usage", "/usage")
-	require.Equal(t, "/usage?model=fast&range=30d", usageFromCalls)
+	require.Equal(t, "/usage?model=fast", usageFromCalls)
 
 	require.Equal(t, "/calls?model=fast", callsCursorURL(fromCalls, "", ""))
 	require.Equal(t, "/calls?before=01J4ZQ7K6N4W8F3R2T5Y8M9P0A&model=fast", callsCursorURL(fromCalls, "01J4ZQ7K6N4W8F3R2T5Y8M9P0A", ""))
 	require.Equal(t, "/calls?after=01J4ZQ7K6N4W8F3R2T5Y8M9P0A&model=fast", callsCursorURL(fromCalls, "", "01J4ZQ7K6N4W8F3R2T5Y8M9P0A"))
+}
+
+func TestAdminFilterCrossLinkWindowMatrix(t *testing.T) {
+	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	custom := url.Values{
+		"range": []string{"custom"},
+		"from":  []string{"2026-08-01T00:00:00Z"},
+		"to":    []string{"2026-08-08T00:00:00Z"},
+		"tz":    []string{"Asia/Shanghai"},
+	}
+	customURLs := "from=2026-08-01T00%3A00%3A00Z&range=custom&to=2026-08-08T00%3A00%3A00Z&tz=Asia%2FShanghai"
+	tests := []struct {
+		name       string
+		query      url.Values
+		usageURL   string
+		callsURL   string
+		rangeParam string
+	}{
+		{name: "default", usageURL: "/usage", callsURL: "/calls"},
+		{name: "24h", query: url.Values{"range": []string{"24h"}}, usageURL: "/usage?range=24h", callsURL: "/calls?range=24h", rangeParam: "24h"},
+		{name: "7d", query: url.Values{"range": []string{"7d"}}, usageURL: "/usage", callsURL: "/calls"},
+		{name: "30d", query: url.Values{"range": []string{"30d"}}, usageURL: "/usage?range=30d", callsURL: "/calls?range=30d", rangeParam: "30d"},
+		{name: "90d", query: url.Values{"range": []string{"90d"}}, usageURL: "/usage?range=90d", callsURL: "/calls?range=90d", rangeParam: "90d"},
+		{name: "custom", query: custom, usageURL: "/usage?" + customURLs, callsURL: "/calls?" + customURLs, rangeParam: "custom"},
+	}
+	for _, tc := range tests {
+		for _, kind := range []string{"usage", "calls"} {
+			t.Run(tc.name+"/"+kind, func(t *testing.T) {
+				f := parseAdminFilter(tc.query, now, kind)
+				page := newAdminPageData(kind, "title", kind, f)
+				require.Equal(t, tc.usageURL, page.UsageURL)
+				require.Equal(t, tc.callsURL, page.CallsURL)
+				require.Equal(t, tc.rangeParam, makeAdminFilterData(f, kind, filterOptions{}).RangeParam)
+			})
+		}
+	}
+
+	t.Run("all from calls falls back to the shared Usage default", func(t *testing.T) {
+		f := parseAdminFilter(url.Values{"range": []string{"all"}}, now, "calls")
+		page := newAdminPageData("calls", "title", "calls", f)
+		require.Equal(t, "/usage", page.UsageURL)
+		require.Equal(t, "/calls?range=all", page.CallsURL)
+		require.Equal(t, "all", makeAdminFilterData(f, "calls", filterOptions{}).RangeParam)
+	})
+	t.Run("all remains invalid for Usage", func(t *testing.T) {
+		f := parseAdminFilter(url.Values{"range": []string{"all"}}, now, "usage")
+		page := newAdminPageData("usage", "title", "usage", f)
+		require.Equal(t, "7d", f.Range)
+		require.Equal(t, "/usage", page.UsageURL)
+		require.Equal(t, "/calls", page.CallsURL)
+		require.Empty(t, makeAdminFilterData(f, "usage", filterOptions{}).RangeParam)
+	})
 }
 
 func TestOutcomeSQL(t *testing.T) {
@@ -731,7 +783,7 @@ func testAdminCallULID(sequence int) string {
 	return ulid.MustNew(ulid.Timestamp(time.UnixMilli(int64(sequence+1))), bytes.NewReader(make([]byte, 10))).String()
 }
 
-func TestAdminCallsKeysetTraversalHasNoCountOffsetAndDefaultsTo30Days(t *testing.T) {
+func TestAdminCallsKeysetTraversalHasNoCountOffsetAndDefaultsTo7Days(t *testing.T) {
 	db := openCallLoggerTestDB(t)
 	now := time.Now().UTC()
 	for i := range 123 {
@@ -741,9 +793,9 @@ func TestAdminCallsKeysetTraversalHasNoCountOffsetAndDefaultsTo30Days(t *testing
 		}).Error)
 	}
 	// A row just outside the default window proves the public handler is bounded,
-	// while parseAdminFilter's fixed-clock test pins the exact 30-day duration.
+	// while parseAdminFilter's fixed-clock test pins the exact 7-day duration.
 	require.NoError(t, db.Create(&LLMCallIndex{
-		ID: testAdminCallULID(123), CreatedAt: now.Add(-31 * 24 * time.Hour), Model: "fast",
+		ID: testAdminCallULID(123), CreatedAt: now.Add(-8 * 24 * time.Hour), Model: "fast",
 		Provider: "primary", APIKeyName: "alice", HTTPStatus: 200, S3Prefix: "calls/old",
 	}).Error)
 
@@ -801,7 +853,7 @@ func TestAdminCallsKeysetTraversalHasNoCountOffsetAndDefaultsTo30Days(t *testing
 		forward = append(forward, ids(page)...)
 	}
 	require.Len(t, forward, 123)
-	require.NotContains(t, forward, testAdminCallULID(123), "the 31-day-old row is outside the default window")
+	require.NotContains(t, forward, testAdminCallULID(123), "the 8-day-old row is outside the default window")
 	seen := make(map[string]bool, len(forward))
 	for i, id := range forward {
 		require.False(t, seen[id], "forward cursor traversal duplicated %s", id)

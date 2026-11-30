@@ -38,6 +38,10 @@ describe("Calls filters", () => {
     });
     expect(container.querySelector("header")).not.toBeNull();
     expect(container.querySelector("select[aria-label='Model filter']")).not.toBeNull();
+    const heading = container.querySelector("h1")!.parentElement!.parentElement!;
+    expect(heading.querySelector("[role='radiogroup'][aria-label='Time range']")).not.toBeNull();
+    expect(container.querySelector("section[aria-label='Dashboard filters'] [role='radiogroup']")).toBeNull();
+    expect(container.querySelector("select[name='range']")).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(0);
   });
 
@@ -130,6 +134,22 @@ describe("Calls filters", () => {
     } finally {
       if (pushStateDescriptor) Object.defineProperty(window.history, "pushState", pushStateDescriptor);
     }
+  });
+
+  test("keeps pagers around the table in DOM order without a fixed-height scroller", async () => {
+    const initial = callsPage();
+    initial.calls!.next = `/calls?before=${initial.calls!.rows[0]!.id}`;
+    await act(async () => {
+      render(<CallsPage initial={initial} />, container);
+    });
+
+    const pagers = container.querySelectorAll("nav[aria-label='Calls pages']");
+    const tableScroll = container.querySelector<HTMLDivElement>(".tbl-scroll")!;
+    expect(pagers).toHaveLength(2);
+    expect(tableScroll).not.toBeNull();
+    expect(pagers[0]!.compareDocumentPosition(tableScroll)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(tableScroll.compareDocumentPosition(pagers[1]!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(tableScroll.classList.contains("max-h-[72vh]")).toBe(false);
   });
 
   test("cursor links preserve filters and popstate restores the prior cursor", async () => {

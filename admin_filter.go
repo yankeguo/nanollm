@@ -6,7 +6,10 @@ import (
 	"time"
 )
 
-const maxAdminUsageRange = 366 * 24 * time.Hour
+const (
+	defaultAdminRange  = "7d"
+	maxAdminUsageRange = 366 * 24 * time.Hour
+)
 
 type adminWindow struct {
 	Range  string
@@ -49,18 +52,14 @@ func parseAdminFilter(q url.Values, now time.Time, kind string) adminFilter {
 	}
 	loc := f.tzLoc()
 	rng := q.Get("range")
-	if kind == "calls" {
-		switch rng {
-		case "24h", "7d", "30d", "90d", "custom", "all":
-		default:
-			rng = "30d"
+	switch rng {
+	case "24h", "7d", "30d", "90d", "custom":
+	case "all":
+		if kind != "calls" {
+			rng = defaultAdminRange
 		}
-	} else {
-		switch rng {
-		case "24h", "7d", "30d", "90d", "custom":
-		default:
-			rng = "7d"
-		}
+	default:
+		rng = defaultAdminRange
 	}
 	f.Range = rng
 
@@ -71,10 +70,7 @@ func parseAdminFilter(q url.Values, now time.Time, kind string) adminFilter {
 		from, okFrom := parseAdminTime(q.Get("from"), loc)
 		to, okTo := parseAdminTime(q.Get("to"), loc)
 		if !okFrom || !okTo || !to.After(from) || (kind == "usage" && to.Sub(from) > maxAdminUsageRange) {
-			f.Range = "7d"
-			if kind == "calls" {
-				f.Range = "30d"
-			}
+			f.Range = defaultAdminRange
 			f.Bounded = true
 			f.From, f.To = presetWindow(f.Range, now)
 			break
@@ -170,13 +166,9 @@ func (f adminFilter) window() adminWindow {
 	return adminWindow{Range: f.Range, Bucket: f.Bucket, From: f.From, To: f.To}
 }
 
-func (f adminFilter) values(kind string) url.Values {
+func (f adminFilter) values(_ string) url.Values {
 	v := url.Values{}
-	switch {
-	case f.Range == "":
-	case kind == "calls" && f.Range == "30d":
-	case kind == "usage" && f.Range == "7d":
-	default:
+	if f.Range != "" && f.Range != defaultAdminRange {
 		v.Set("range", f.Range)
 	}
 	if f.Range == "custom" && f.Bounded {
@@ -216,7 +208,7 @@ func (f adminFilter) path(kind, base string) string {
 func (f adminFilter) forUsage() adminFilter {
 	g := f
 	if g.Range == "all" || g.Range == "" {
-		g.Range = "7d"
+		g.Range = defaultAdminRange
 		g.Bounded = true
 		g.From = time.Time{}
 		g.To = time.Time{}
@@ -234,10 +226,10 @@ func makeAdminFilterData(f adminFilter, kind string, opts filterOptions) adminFi
 	if tz == "" {
 		tz = "UTC"
 	}
-	// RangeParam mirrors values(): omit the range hidden input when it is the
-	// kind's default so the dimension form does not pin it explicitly.
+	// RangeParam mirrors values(): omit the range hidden input for the shared
+	// default so the dimension form does not pin it explicitly.
 	rangeParam := f.Range
-	if rangeParam == "" || (kind == "usage" && rangeParam == "7d") || (kind == "calls" && rangeParam == "30d") {
+	if rangeParam == "" || rangeParam == defaultAdminRange {
 		rangeParam = ""
 	}
 	data := adminFilterData{

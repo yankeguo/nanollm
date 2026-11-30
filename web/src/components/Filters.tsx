@@ -1,4 +1,4 @@
-import { useMemo, useState } from "preact/hooks";
+import { useMemo, useRef, useState } from "preact/hooks";
 import type { FilterData } from "../types";
 import { browserTimeZone } from "../lib/format";
 
@@ -39,10 +39,11 @@ export function instantFromWall(value: string, zone: string): Date | null {
   return new Date(guess);
 }
 
+const defaultRange = "7d";
+
 export function filterURL(filter: FilterData, patch: Partial<FilterData> = {}): string {
   const next = { ...filter, ...patch };
   const params = new URLSearchParams();
-  const defaultRange = filter.action === "/calls" ? "30d" : "7d";
   if (next.range && next.range !== defaultRange) params.set("range", next.range);
   if (next.range === "custom") {
     if (next.from_rfc) params.set("from", next.from_rfc);
@@ -101,11 +102,12 @@ function DimensionSelect({
   );
 }
 
-export function Filters({ filter, onNavigate }: { filter: FilterData; onNavigate: (url: string) => void }) {
+export function WindowFilter({ filter, onNavigate }: { filter: FilterData; onNavigate: (url: string) => void }) {
   const initialZone = filter.tz_explicit ? filter.tz : browserTimeZone();
   const [range, setRange] = useState(filter.range);
   const [zone, setZone] = useState(initialZone || "UTC");
   const [rangeError, setRangeError] = useState("");
+  const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const zoned = (rfc: string, fallback: string) => {
     if (!rfc) return fallback;
     const date = new Date(rfc);
@@ -127,6 +129,17 @@ export function Filters({ filter, onNavigate }: { filter: FilterData; onNavigate
     setRange(next);
     setRangeError("");
     if (next !== "custom") onNavigate(filterURL(filter, { range: next }));
+  };
+  const rangeKeyDown = (event: KeyboardEvent, index: number) => {
+    let next: number;
+    if (event.key === "ArrowLeft") next = (index - 1 + filter.range_options.length) % filter.range_options.length;
+    else if (event.key === "ArrowRight") next = (index + 1) % filter.range_options.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = filter.range_options.length - 1;
+    else return;
+    event.preventDefault();
+    optionRefs.current[next]?.focus();
+    changeRange(filter.range_options[next]!);
   };
   const changeZone = (next: string) => {
     setZone(next);
@@ -160,36 +173,56 @@ export function Filters({ filter, onNavigate }: { filter: FilterData; onNavigate
       tz_explicit: true,
     }));
   };
-  const dimension = (name: Dimension, value: string) => onNavigate(filterURL(filter, { [name]: value }));
-  const defaultRange = filter.action === "/calls" ? "30d" : "7d";
   const activeCount = [filter.model, filter.provider, filter.api_key, filter.outcome].filter(Boolean).length + (filter.range !== defaultRange ? 1 : 0);
 
   return (
-    <section class="card mb-6 overflow-hidden" aria-label="Dashboard filters">
-      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-edge bg-surface-raised px-4 py-3">
-        <form class="rangefilter flex flex-wrap items-center gap-2" onSubmit={applyCustom}>
-          <span class="mr-1 inline-flex items-center gap-2 text-xs font-semibold text-fg-muted"><span class="icon-[lucide--calendar-range] text-fg-subtle" /> Window</span>
-          <select name="range" aria-label="Time range" class="input input-sm input-auto" value={range} onChange={(e) => changeRange(e.currentTarget.value)}>
-            {filter.range_options.map((option) => <option key={option} value={option}>{option}</option>)}
-          </select>
-          {range === "custom" && (
-            <span class="custombits flex flex-wrap items-center gap-2">
-              <input type="datetime-local" aria-label="From" aria-describedby={rangeError ? "custom-range-error" : undefined} class="input input-sm w-48" value={from} onInput={(e) => setFrom(e.currentTarget.value)} required />
-              <span class="text-fg-subtle" aria-hidden="true">→</span>
-              <input type="datetime-local" aria-label="To" aria-describedby={rangeError ? "custom-range-error" : undefined} class="input input-sm w-48" value={to} onInput={(e) => setTo(e.currentTarget.value)} required />
-              <select name="tz" aria-label="Timezone" class="input input-sm input-auto" value={zone} onChange={(e) => changeZone(e.currentTarget.value)}>
-                {zones.map((item) => <option key={item} value={item}>{item}</option>)}
-              </select>
-              <button type="submit" class="btn btn-sm btn-primary" title="Apply range"><span class="icon-[lucide--check]" /> Apply</button>
-            </span>
-          )}
-        </form>
-        <div class="flex items-center gap-2">
-          {activeCount > 0 && <span class="filter-chip">{activeCount} active</span>}
-          {activeCount > 0 && <button type="button" class="btn btn-sm btn-ghost" onClick={() => onNavigate(filter.action)}><span class="icon-[lucide--rotate-ccw]" /> Reset</button>}
+    <div class={`window-filter relative flex w-full flex-col items-stretch gap-3 sm:w-auto sm:items-end ${range === "custom" ? rangeError ? "sm:mb-32" : "sm:mb-[4.5rem]" : ""}`}>
+      <div class="flex flex-wrap items-center gap-2 sm:justify-end">
+        <span class="mr-1 inline-flex items-center gap-1.5 text-xs font-semibold text-fg-muted"><span class="icon-[lucide--calendar-range] text-fg-subtle" aria-hidden="true" /> Window</span>
+        <div class="inline-flex items-center gap-1 rounded-lg border border-edge bg-surface-inset p-1 shadow-sm" role="radiogroup" aria-label="Time range">
+          {filter.range_options.map((option, index) => {
+            const checked = range === option;
+            const label = option === "all" ? "All" : option === "custom" ? "Custom" : option;
+            return (
+              <button
+                key={option}
+                ref={(element) => { optionRefs.current[index] = element; }}
+                type="button"
+                role="radio"
+                aria-checked={checked}
+                tabIndex={checked ? 0 : -1}
+                class={`inline-flex min-h-8 cursor-pointer items-center justify-center rounded-md px-2 text-xs font-semibold whitespace-nowrap sm:px-3 ${checked ? "bg-accent text-on-accent shadow-sm" : "bg-transparent text-fg-muted hover:bg-surface-raised hover:text-fg"}`}
+                onClick={() => changeRange(option)}
+                onKeyDown={(event) => rangeKeyDown(event, index)}
+              >
+                {label}
+              </button>
+            );
+          })}
         </div>
+        {activeCount > 0 && <span class="filter-chip">{activeCount} active</span>}
+        {activeCount > 0 && <button type="button" class="btn btn-sm btn-ghost" onClick={() => onNavigate(filter.action)}><span class="icon-[lucide--rotate-ccw]" /> Reset</button>}
       </div>
-      {rangeError && <p id="custom-range-error" class="border-b border-edge bg-danger-soft px-4 py-2 text-sm text-danger" role="alert">{rangeError}</p>}
+      {range === "custom" && (
+        <form class="rangefilter custombits flex flex-wrap items-center gap-2 rounded-xl border border-edge bg-surface p-3 shadow-sm sm:absolute sm:right-0 sm:top-full sm:z-10 sm:mt-3 sm:w-max sm:justify-end" aria-label="Custom time range" onSubmit={applyCustom}>
+          <input type="datetime-local" aria-label="From" aria-describedby={rangeError ? "custom-range-error" : undefined} class="input input-sm w-full sm:w-44" value={from} onInput={(e) => setFrom(e.currentTarget.value)} required />
+          <span class="text-fg-subtle" aria-hidden="true">→</span>
+          <input type="datetime-local" aria-label="To" aria-describedby={rangeError ? "custom-range-error" : undefined} class="input input-sm w-full sm:w-44" value={to} onInput={(e) => setTo(e.currentTarget.value)} required />
+          <select name="tz" aria-label="Timezone" class="input input-sm w-full sm:w-44" value={zone} onChange={(e) => changeZone(e.currentTarget.value)}>
+            {zones.map((item) => <option key={item} value={item}>{item}</option>)}
+          </select>
+          <button type="submit" class="btn btn-sm btn-primary" title="Apply range"><span class="icon-[lucide--check]" /> Apply</button>
+          {rangeError && <p id="custom-range-error" class="w-full rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger" role="alert">{rangeError}</p>}
+        </form>
+      )}
+    </div>
+  );
+}
+
+export function Filters({ filter, onNavigate }: { filter: FilterData; onNavigate: (url: string) => void }) {
+  const dimension = (name: Dimension, value: string) => onNavigate(filterURL(filter, { [name]: value }));
+  return (
+    <section class="card mb-6 overflow-hidden" aria-label="Dashboard filters">
       <form class="dim-filter flex flex-wrap items-end gap-3 px-4 py-4" onSubmit={(e) => e.preventDefault()}>
         <span class="mb-2 mr-1 inline-flex items-center gap-2 text-xs font-semibold text-fg-muted"><span class="icon-[lucide--sliders-horizontal] text-fg-subtle" /> Dimensions</span>
         <DimensionSelect label="Model" name="model" value={filter.model} options={filter.model_options} onChange={dimension} />

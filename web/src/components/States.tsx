@@ -27,7 +27,7 @@ export function PageHeading({
         <h1 class="page-title">{title}</h1>
         <p class="mt-2 max-w-2xl text-sm leading-6 text-fg-muted">{description}</p>
       </div>
-      {actions && <div class="flex items-center gap-2">{actions}</div>}
+      {actions && <div class="flex w-full items-center gap-2 sm:w-auto">{actions}</div>}
     </div>
   );
 }

@@ -2,7 +2,7 @@ import type { CallMetadata, DetailData, FilterData, PageData } from "../types";
 
 export const testFilter: FilterData = {
   action: "/calls",
-  range: "30d",
+  range: "7d",
   range_options: ["all", "24h", "7d", "30d", "90d", "custom"],
   range_param: "",
   model: "",

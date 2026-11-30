@@ -175,11 +175,11 @@ func TestDocumentationContracts(t *testing.T) {
 			},
 		},
 		{
-			id: "Q-1_calls_default_30d_keyset_only",
+			id: "Q-1_calls_default_7d_keyset_only",
 			required: map[string][]string{
-				"README.md":    {"default window is the rolling last **30 days**", "only **Previous/Next**", "does not run a total `COUNT`", "arbitrary numeric page jumps"},
-				"README.zh.md": {"默认滚动最近 30 天", "keyset 上一页/下一页", "不执行全量 COUNT", "任意数字跳页"},
-				"AGENTS.md":    {"Calls defaults to a rolling 30-day window", "without a total row/page count or arbitrary numeric jumps"},
+				"README.md":    {"default window is the rolling last **7 days**", "only **Previous/Next**", "does not run a total `COUNT`", "arbitrary numeric page jumps"},
+				"README.zh.md": {"默认滚动最近 7 天", "keyset 上一页/下一页", "不执行全量 COUNT", "任意数字跳页"},
+				"AGENTS.md":    {"Usage and Calls default to a shared rolling 7-day window", "without a total row/page count or arbitrary numeric jumps"},
 			},
 		},
 		{
