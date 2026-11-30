@@ -7,10 +7,17 @@ mysql:
 #   # Programmatic/internal endpoint; use the browser-reachable endpoint below
 #   # for presigned attachment URLs. Both must be full http(s) URLs.
 #   endpoint: http://minio.internal:9000
+#   # Browser-facing S3 *service* endpoint WITHOUT the bucket. Virtual-host
+#   # addressing prepends "<bucket>." exactly once; for Tencent COS use
+#   # https://cos.<region>.myqcloud.com, not https://<bucket>.cos.<region>....
+#   # A host that already starts with "<bucket>." is a startup error unless
+#   # use_path_style=true.
 #   public_endpoint: https://s3.example.com
-#   # Optional exact URL prefix for CDN/custom domains: <base>/<key>, no bucket.
-#   # Takes priority over public_endpoint. Use public_read=true for a public CDN;
-#   # false presigns the exact base+key URL for an S3-compatible public endpoint.
+#   # Optional exact URL prefix for CDN/custom domains: <base>/<key>, no bucket
+#   # appended. Include the bucket when it belongs to the public host, e.g.
+#   # https://<bucket>.cos.<region>.myqcloud.com. Takes priority over
+#   # public_endpoint. Use public_read=true for a public CDN; false presigns the
+#   # exact base+key URL for an S3-compatible public endpoint.
 #   public_base_url: https://cdn.example.com/archive
 #   bucket: nanollm
 #   region: us-east-1

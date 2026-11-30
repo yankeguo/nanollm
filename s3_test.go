@@ -210,6 +210,59 @@ func TestObjectStoreRejectsAmbiguousPublicURLs(t *testing.T) {
 	}
 }
 
+func TestObjectStoreRejectsPublicEndpointWithBucketPrefix(t *testing.T) {
+	const bucket = "nanollm-1254424054"
+	bucketEndpoint := "https://" + bucket + ".cos.ap-guangzhou.myqcloud.com"
+	tests := []struct {
+		name   string
+		mutate func(*S3Config)
+	}{
+		{name: "virtual-host bucket prefix", mutate: func(cfg *S3Config) {
+			cfg.PublicEndpoint = bucketEndpoint
+		}},
+		{name: "bucket prefix with port", mutate: func(cfg *S3Config) {
+			cfg.PublicEndpoint = bucketEndpoint + ":9443"
+		}},
+		{name: "bucket prefix with base path", mutate: func(cfg *S3Config) {
+			cfg.PublicEndpoint = bucketEndpoint + "/archive"
+		}},
+		{name: "uppercase bucket", mutate: func(cfg *S3Config) {
+			cfg.Bucket = "Nanollm-1254424054"
+			cfg.PublicEndpoint = bucketEndpoint
+		}},
+		{name: "uppercase public endpoint host", mutate: func(cfg *S3Config) {
+			cfg.PublicEndpoint = "https://NANOLLM-1254424054.cos.ap-guangzhou.myqcloud.com"
+		}},
+		{name: "inherited internal endpoint", mutate: func(cfg *S3Config) {
+			cfg.Endpoint = bucketEndpoint
+			cfg.PublicEndpoint = ""
+		}},
+		{name: "public base URL does not exempt public endpoint", mutate: func(cfg *S3Config) {
+			// public_base_url wins URL construction, but public_endpoint still
+			// builds the public presign client, so a bucket-prefixed host is
+			// ambiguous configuration and fails fast.
+			cfg.PublicEndpoint = bucketEndpoint
+			cfg.PublicBaseURL = bucketEndpoint
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testS3Config("http://internal.example.com")
+			cfg.Bucket = bucket
+			cfg.UsePathStyle = false
+			tt.mutate(&cfg)
+			store, err := NewObjectStore(cfg)
+			require.Error(t, err)
+			assert.Nil(t, store)
+			assert.Contains(t, err.Error(), "already includes bucket")
+			assert.Contains(t, err.Error(), "service endpoint")
+			assert.Contains(t, err.Error(), "public_base_url")
+			assert.NotContains(t, err.Error(), cfg.AccessKeyID)
+			assert.NotContains(t, err.Error(), cfg.SecretAccessKey)
+		})
+	}
+}
+
 func TestObjectStoreNormalizesPublicDefaultPorts(t *testing.T) {
 	for _, baseURL := range []bool{false, true} {
 		for _, publicRead := range []bool{false, true} {
@@ -233,6 +286,94 @@ func TestObjectStoreNormalizesPublicDefaultPorts(t *testing.T) {
 				assert.NotContains(t, rawURL, ":443")
 			})
 		}
+	}
+}
+
+func TestObjectStorePublicEndpointAddsBucketExactlyOnce(t *testing.T) {
+	const bucket = "nanollm-1254424054"
+	for _, publicRead := range []bool{true, false} {
+		t.Run(fmt.Sprintf("publicRead=%v", publicRead), func(t *testing.T) {
+			cfg := testS3Config("http://cos.ap-guangzhou.myqcloud.com")
+			cfg.PublicEndpoint = "https://cos.ap-guangzhou.myqcloud.com"
+			cfg.Bucket = bucket
+			cfg.Region = "ap-guangzhou"
+			cfg.UsePathStyle = false
+			cfg.PublicRead = publicRead
+			store, err := NewObjectStore(cfg)
+			require.NoError(t, err)
+			require.NotNil(t, store)
+
+			rawURL, err := store.DetailURL(context.Background(), "calls/123/request.json")
+			require.NoError(t, err)
+			parsed, err := url.Parse(rawURL)
+			require.NoError(t, err)
+			assert.Equal(t, "https", parsed.Scheme)
+			assert.Equal(t, bucket+".cos.ap-guangzhou.myqcloud.com", parsed.Host)
+			assert.Equal(t, "/calls/123/request.json", parsed.Path)
+			assert.Equal(t, 1, strings.Count(parsed.Host, bucket), "virtual-host public endpoint must prepend the bucket exactly once")
+			assert.NotContains(t, parsed.Host, bucket+"."+bucket)
+			assert.Equal(t, "https://"+bucket+".cos.ap-guangzhou.myqcloud.com", store.PublicOrigin())
+			assert.Equal(t, publicRead, parsed.Query().Get("X-Amz-Signature") == "")
+		})
+	}
+}
+
+func TestObjectStorePublicBaseURLKeepsBucketExactlyOnce(t *testing.T) {
+	const bucket = "nanollm-1254424054"
+	baseURL := "https://" + bucket + ".cos.ap-guangzhou.myqcloud.com"
+	for _, publicRead := range []bool{true, false} {
+		t.Run(fmt.Sprintf("publicRead=%v", publicRead), func(t *testing.T) {
+			cfg := testS3Config("http://cos.ap-guangzhou.myqcloud.com")
+			cfg.PublicEndpoint = "https://cos.ap-guangzhou.myqcloud.com"
+			cfg.PublicBaseURL = baseURL
+			cfg.Bucket = bucket
+			cfg.Region = "ap-guangzhou"
+			cfg.UsePathStyle = false
+			cfg.PublicRead = publicRead
+			store, err := NewObjectStore(cfg)
+			require.NoError(t, err)
+			require.NotNil(t, store)
+
+			rawURL, err := store.DetailURL(context.Background(), "calls/123/request.json")
+			require.NoError(t, err)
+			parsed, err := url.Parse(rawURL)
+			require.NoError(t, err)
+			assert.Equal(t, "https", parsed.Scheme)
+			assert.Equal(t, bucket+".cos.ap-guangzhou.myqcloud.com", parsed.Host)
+			assert.Equal(t, "/calls/123/request.json", parsed.Path)
+			assert.Equal(t, 1, strings.Count(parsed.Host, bucket), "exact public base URL must include the bucket exactly once")
+			assert.NotContains(t, parsed.Host, bucket+"."+bucket)
+			assert.Equal(t, baseURL, store.PublicOrigin())
+			assert.Equal(t, publicRead, parsed.Query().Get("X-Amz-Signature") == "")
+		})
+	}
+}
+
+func TestObjectStorePathStyleDoesNotPrependBucketToPublicEndpoint(t *testing.T) {
+	const bucket = "nanollm-1254424054"
+	endpointHost := bucket + ".cos.ap-guangzhou.myqcloud.com"
+	for _, publicRead := range []bool{true, false} {
+		t.Run(fmt.Sprintf("publicRead=%v", publicRead), func(t *testing.T) {
+			cfg := testS3Config("http://internal.example.com")
+			// Path-style addressing never prepends the bucket to the host, so an
+			// endpoint host that already starts with "<bucket>." is not rejected.
+			cfg.PublicEndpoint = "https://" + endpointHost
+			cfg.Bucket = bucket
+			cfg.Region = "ap-guangzhou"
+			cfg.UsePathStyle = true
+			cfg.PublicRead = publicRead
+			store, err := NewObjectStore(cfg)
+			require.NoError(t, err)
+			require.NotNil(t, store)
+
+			rawURL, err := store.DetailURL(context.Background(), "calls/123/request.json")
+			require.NoError(t, err)
+			parsed, err := url.Parse(rawURL)
+			require.NoError(t, err)
+			assert.Equal(t, endpointHost, parsed.Host)
+			assert.Equal(t, "/"+bucket+"/calls/123/request.json", parsed.Path)
+			assert.Equal(t, 1, strings.Count(parsed.Host, bucket))
+		})
 	}
 }
 

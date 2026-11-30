@@ -71,9 +71,16 @@ mysql:
 # index-only mode. Non-empty environment values override YAML.
 s3:
   endpoint: http://minio.internal.example.com:9000
+  # Browser-facing S3 *service* endpoint WITHOUT the bucket. For virtual-host
+  # addressing nanollm prepends "<bucket>." exactly once; for Tencent COS use
+  # https://cos.<region>.myqcloud.com, not https://<bucket>.cos.<region>...
+  # A host that already starts with "<bucket>." fails startup unless
+  # use_path_style is true.
   public_endpoint: https://s3.example.com
   # Optional exact URL prefix: <base>/<objectKey>, with no bucket segment added.
-  # Takes priority over public_endpoint. Use public_read=true for a public CDN.
+  # Include the bucket when it belongs to the public host, e.g.
+  # https://<bucket>.cos.<region>.myqcloud.com. Takes priority over
+  # public_endpoint. Use public_read=true for a public CDN.
   # public_base_url: https://cdn.example.com/archive
   bucket: nanollm
   region: us-east-1
@@ -150,8 +157,8 @@ models:
 | `mysql.dsn` | yes | MySQL DSN (`user:pass@tcp(host:3306)/dbname`). Connection params are forced: `charset=utf8mb4`, `parseTime=true`, `loc=UTC`, `time_zone='UTC'` |
 | `s3` | no | Enables S3 detail storage when present. If enabled, `bucket`, `region`, `access_key_id`, and `secret_access_key` are required |
 | `s3.endpoint` | no | Full internal/programmatic `http(s)` endpoint. Empty selects the AWS S3 default endpoint |
-| `s3.public_endpoint` | no | Full independent browser-reachable S3 endpoint used when `public_base_url` is unset; defaults to `s3.endpoint` |
-| `s3.public_base_url` | no | Exact HTTP(S) URL prefix for `<base>/<objectKey>`; objectKey includes `s3.prefix`, and no bucket segment is added. Takes priority over `public_endpoint` |
+| `s3.public_endpoint` | no | Full independent browser-reachable S3 **service** endpoint **without the bucket**, used when `public_base_url` is unset; defaults to `s3.endpoint`. For virtual-host addressing nanollm prepends `<bucket>.`; a host already starting with `<bucket>.` is a startup error unless `use_path_style` is `true` |
+| `s3.public_base_url` | no | Exact HTTP(S) URL prefix for `<base>/<objectKey>`; objectKey includes `s3.prefix`, and no bucket segment is added. **Include the bucket in this prefix when it belongs to the public host** (e.g. `https://<bucket>.cos.<region>.myqcloud.com`). Takes priority over `public_endpoint` |
 | `s3.bucket` | when S3 is enabled | Bucket name |
 | `s3.region` | when S3 is enabled | Signing region, including for MinIO |
 | `s3.access_key_id` / `s3.secret_access_key` | when S3 is enabled | Static object-storage credentials |
@@ -390,7 +397,7 @@ Generic variables (including the two S3-only additions `S3_PREFIX` and `S3_GZIP_
 | Variable | YAML equivalent / meaning |
 |---|---|
 | `S3_ENDPOINT` | `s3.endpoint` |
-| `S3_PUBLIC_ENDPOINT` | `s3.public_endpoint` |
+| `S3_PUBLIC_ENDPOINT` | `s3.public_endpoint`; S3 **service** endpoint without the bucket (virtual-host mode prepends `<bucket>.`) |
 | `S3_PUBLIC_BASE_URL` | `s3.public_base_url`; exact `<base>/<objectKey>` prefix, no bucket added; overrides public-endpoint addressing |
 | `S3_BUCKET` | `s3.bucket` |
 | `S3_REGION` | `s3.region` |
@@ -434,6 +441,24 @@ For public-endpoint bucket addressing, nanollm's explicit switch is **`use_path_
 
 If both endpoints are empty for AWS, the fallback public endpoint is `https://s3.<region>.amazonaws.com`. `public_endpoint` is otherwise a **complete, independent browser-facing S3 endpoint**: its scheme, host, port, and base path may all differ from the internal endpoint. nanollm does not derive it by string replacement; set the full public URL explicitly when inheritance is not appropriate.
 
+`public_endpoint` is a **service endpoint and must not include the bucket**. In virtual-host mode (`use_path_style: false`, the default) nanollm prepends `<bucket>.` exactly once, so a host that already starts with `<bucket>.` would become `<bucket>.<bucket>.<endpoint>` and fail TLS name validation; such configuration is rejected at startup unless `use_path_style: true`. `public_base_url` is the opposite: it is used verbatim, so it **must** include the bucket when the bucket belongs to the public host. `public_endpoint` is still validated when `public_base_url` wins URL construction, because it always builds the public presign client.
+
+Tencent COS example (virtual-host addressing, bucket `nanollm-1254424054`, region `ap-guangzhou`):
+
+```yaml
+s3:
+  endpoint: https://cos.ap-guangzhou.myqcloud.com
+  # Browser-facing service endpoint WITHOUT the bucket.
+  public_endpoint: https://cos.ap-guangzhou.myqcloud.com
+  # Alternative exact prefix WITH the bucket; takes priority when set.
+  # public_base_url: https://nanollm-1254424054.cos.ap-guangzhou.myqcloud.com
+  bucket: nanollm-1254424054
+  region: ap-guangzhou
+  use_path_style: false
+```
+
+Either configuration produces exactly one `nanollm-1254424054` label in the browser-facing host. Setting `public_endpoint: https://nanollm-1254424054.cos.ap-guangzhou.myqcloud.com` fails startup: it would produce `https://nanollm-1254424054.nanollm-1254424054.cos.ap-guangzhou.myqcloud.com` and `ERR_CERT_COMMON_NAME_INVALID` in the browser.
+
 Signing and public access depend on the selected mode:
 
 - `public_read=false` (default) uses presigned GET URLs with `presign_ttl`, default **7 days**; values must be between **1 second and 7 days inclusive** to satisfy SigV4. Treat them as temporary bearer credentials.
@@ -450,7 +475,8 @@ Troubleshooting browser-facing URLs:
 - **Direct body 403:** the browser refreshes detail metadata and retries once to handle an expired presigned URL. A repeated 403 still requires checking object policy, signature, CDN behavior, or TTL; it is not automatically retried forever.
 - **403 from an ordinary CDN with `public_read=false`:** use `public_read=true` with correct CDN public/origin access, or point the base to an S3-compatible SigV4 endpoint instead.
 - **CORS/preflight failure:** configure CORS on the actual browser-facing bucket, CDN, or custom domain, not only on the internal endpoint. Browser reachability and object authorization remain separately necessary.
-- **Missing or duplicated bucket path:** remember that base-URL mode adds no bucket, while public-endpoint mode applies normal bucket addressing. Check the configured base path and CDN origin/path mapping.
+- **Missing or duplicated bucket path:** remember that base-URL mode adds no bucket, while public-endpoint mode applies normal bucket addressing. Check the configured base path and CDN origin/path mapping. A virtual-host `public_endpoint` that already starts with `<bucket>.` is rejected at startup; keep the bucket only in `public_base_url`, or omit it there and in `public_endpoint` in path-style mode.
+- **`ERR_CERT_COMMON_NAME_INVALID` with a doubled bucket in the host:** the browser URL contained `<bucket>.<bucket>.<endpoint>`. Set `public_endpoint` to the service endpoint (for Tencent COS, `https://cos.<region>.myqcloud.com`) or move the complete bucket host into `public_base_url`; the startup validation rejects the misconfiguration.
 - **Browser cannot reach an inherited URL:** set a complete independent `S3_PUBLIC_ENDPOINT` or `S3_PUBLIC_BASE_URL`; do not rely on an internal-only `S3_ENDPOINT`.
 
 ### Browser CORS for direct detail bodies

@@ -101,6 +101,17 @@ func NewObjectStore(cfg S3Config) (*ObjectStore, error) {
 			Host:   fmt.Sprintf("s3.%s.amazonaws.com", region),
 		}
 	}
+	// public_endpoint is a service endpoint: the SDK prepends the bucket for
+	// virtual-host addressing. A host that already starts with "<bucket>." would
+	// produce "<bucket>.<bucket>.<endpoint>" and fail TLS name validation, so
+	// reject it at startup instead of emitting unusable presigned URLs. This is
+	// still enforced when public_base_url wins URL construction, because
+	// public_endpoint always builds the public presign client.
+	if publicEndpoint != nil && !cfg.UsePathStyle {
+		if host := strings.ToLower(publicEndpoint.Hostname()); strings.HasPrefix(host, strings.ToLower(cfg.Bucket)+".") {
+			return fail(fmt.Errorf("s3: public endpoint %q already includes bucket %q; set public_endpoint to the service endpoint (e.g. https://cos.<region>.myqcloud.com) or use public_base_url for an exact prefix", publicEndpoint.Host, cfg.Bucket))
+		}
+	}
 	publicBaseURL, err := parseS3Endpoint("public base URL", cfg.PublicBaseURL)
 	if err != nil {
 		return fail(err)

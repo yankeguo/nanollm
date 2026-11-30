@@ -71,9 +71,15 @@ mysql:
 s3:
   # 服务端访问对象存储的 endpoint，可为内网地址；留空则走 AWS 默认 endpoint。
   endpoint: http://minio.internal.example.com:9000
-  # 未设置 public_base_url 时，管理端浏览器使用的独立 S3 endpoint；省略时继承 endpoint。
+  # 未设置 public_base_url 时，管理端浏览器使用的独立 S3 **服务** endpoint；
+  # 省略时继承 endpoint。该值**不含 bucket**：virtual-host 模式下 nanollm 只前置一次
+  # `<bucket>.`；腾讯云 COS 应填 https://cos.<region>.myqcloud.com，
+  # 而不是 https://<bucket>.cos.<region>...。若 host 已以 `<bucket>.` 开头，
+  # 除非 use_path_style=true，否则启动直接失败。
   public_endpoint: https://s3.example.com
   # 可选精确 URL 前缀：<base>/<objectKey>，不会自动添加 bucket 段。
+  # 若 bucket 属于公开 host，必须写进该前缀，例如
+  # https://<bucket>.cos.<region>.myqcloud.com。
   # 优先级高于 public_endpoint；公开 CDN 应配合 public_read=true。
   # public_base_url: https://cdn.example.com/archive
   bucket: nanollm
@@ -150,8 +156,8 @@ models:
 | `s3.access_key_id` | 启用 S3 时必填 | 静态访问凭据 ID |
 | `s3.secret_access_key` | 启用 S3 时必填 | 静态访问凭据 secret |
 | `s3.endpoint` | 否 | 服务端 Put/Get/Head 使用的 endpoint；空值走 AWS 默认 |
-| `s3.public_endpoint` | 否 | 未设置 `public_base_url` 时，浏览器直链及独立 presign 客户端使用的完整 S3 endpoint；默认继承 `endpoint` |
-| `s3.public_base_url` | 否 | 精确 `<base>/<objectKey>` URL 前缀；objectKey 包含 `s3.prefix`，不自动添加 bucket；优先于 `public_endpoint` |
+| `s3.public_endpoint` | 否 | 未设置 `public_base_url` 时，浏览器直链及独立 presign 客户端使用的完整 S3 **服务** endpoint，**不含 bucket**；默认继承 `endpoint`。virtual-host 模式下由 nanollm 前置一次 `<bucket>.`；若 host 已以 `<bucket>.` 开头，除非 `use_path_style=true`，否则启动报错 |
+| `s3.public_base_url` | 否 | 精确 `<base>/<objectKey>` URL 前缀；objectKey 包含 `s3.prefix`，不自动添加 bucket；**bucket 属于公开 host 时必须写进该前缀**（如 `https://<bucket>.cos.<region>.myqcloud.com`）；优先于 `public_endpoint` |
 | `s3.use_path_style` | 否 | 是否 path-style；MinIO 通常设 `true`，默认 `false` |
 | `s3.public_read` | 否 | `true` 不签名公开直链（公开 CDN 或公开读对象策略）；`false` presign，默认 `false`；同时用于附件和默认正文直链 |
 | `s3.detail_proxy` | 否 | 默认 `false`，浏览器直连 request/response URL；`true` 改用根路径 `GET /calls/{id}/request`、`/calls/{id}/response` 流式代理，仅用于无法配置 CORS 的环境 |
@@ -364,7 +370,7 @@ COS > OSS > MINIO
 | 环境变量 | 对应 YAML / 说明 |
 |---|---|
 | `S3_ENDPOINT` | `s3.endpoint` |
-| `S3_PUBLIC_ENDPOINT` | `s3.public_endpoint` |
+| `S3_PUBLIC_ENDPOINT` | `s3.public_endpoint`；S3 **服务** endpoint，**不含 bucket**（virtual-host 模式由代码前置 `<bucket>.`） |
 | `S3_PUBLIC_BASE_URL` | `s3.public_base_url`；精确 `<base>/<objectKey>` 前缀，不添加 bucket，优先于 public endpoint 寻址 |
 | `S3_BUCKET` | `s3.bucket` |
 | `S3_REGION` | `s3.region` |
@@ -524,6 +530,24 @@ PUBLIC_BASE_URL > PUBLIC_ENDPOINT + bucket 寻址 > ENDPOINT + bucket 寻址
 public endpoint 的 bucket 寻址以显式 **`use_path_style`** 配置为准：**不会仅因 hostname 是 `localhost` 就强制 path-style**。AWS SDK 对 IP 字面量 endpoint 自动使用 path-style；请按 S3 兼容部署的实际要求显式设置 `use_path_style` 并核验浏览器 URL，尤其注意 `localhost` 与 `127.0.0.1` 等 IP 的差异。精确 `public_base_url` 模式仍独立处理，绝不自动添加 bucket。
 
 AWS 两个 endpoint 均为空时，public fallback 是 `https://s3.<region>.amazonaws.com`。`public_endpoint` 是**完整独立的浏览器侧 S3 endpoint**，scheme、host、port、base path 都可与内部 endpoint 不同；nanollm 不会通过字符串替换从内网地址推导它，需要公网分离时必须显式填写完整 URL。
+
+`public_endpoint` 是**服务 endpoint，不得包含 bucket**。virtual-host 模式（`use_path_style: false`，默认）下 nanollm 只前置一次 `<bucket>.`；若 host 已以 `<bucket>.` 开头，会得到 `<bucket>.<bucket>.<endpoint>`，浏览器因 TLS 名称校验失败而报 `ERR_CERT_COMMON_NAME_INVALID`，因此该配置在启动时直接报错（`use_path_style: true` 除外）。`public_base_url` 相反：它按原样使用，bucket 属于公开 host 时**必须**写进前缀。即使设置了 `public_base_url`、URL 构建优先使用 base，`public_endpoint` 仍会被校验，因为它始终用于构造 public presign client。
+
+腾讯云 COS 示例（virtual-host 寻址，bucket 为 `nanollm-1254424054`，region 为 `ap-guangzhou`）：
+
+```yaml
+s3:
+  endpoint: https://cos.ap-guangzhou.myqcloud.com
+  # 浏览器侧服务 endpoint，不含 bucket。
+  public_endpoint: https://cos.ap-guangzhou.myqcloud.com
+  # 另一种写法：精确前缀，含 bucket；设置后优先。
+  # public_base_url: https://nanollm-1254424054.cos.ap-guangzhou.myqcloud.com
+  bucket: nanollm-1254424054
+  region: ap-guangzhou
+  use_path_style: false
+```
+
+两种配置生成的浏览器 host 中都只出现一次 `nanollm-1254424054`。若把 `public_endpoint` 写成 `https://nanollm-1254424054.cos.ap-guangzhou.myqcloud.com`，启动会失败：实际 URL 会变成 `https://nanollm-1254424054.nanollm-1254424054.cos.ap-guangzhou.myqcloud.com`，浏览器报 `ERR_CERT_COMMON_NAME_INVALID`。
 
 签名与公开访问规则：
 
@@ -734,7 +758,8 @@ Usage/Calls 的筛选和 Calls 分页使用局部 fetch 更新当前页面，配
 - **附件签名失效**：确认浏览器收到的 host/path 与签名时完全一致，不要签后替换 host 或改写 path；同时检查 TTL。public base 模式签名的是精确 base+key，不会补 bucket。
 - **普通 CDN 返回 403 且 `public_read=false`**：普通 CDN 不会验证 SigV4；公开 CDN 应改为 `public_read=true` 并正确配置公开访问与 origin，或将 base 换成支持精确 URL 签名的 S3 兼容端点。
 - **公开直链 403**：`public_read=true` 不会自动开放 bucket 或 CDN；public endpoint 直链需公开读策略，CDN 直链需 CDN 公开访问及正确的 origin 权限。
-- **bucket 路径缺失或重复**：base 模式不自动添加 bucket，public endpoint 模式才按 path-style/virtual-host 做 bucket 寻址；检查 base 路径及 CDN origin/path 映射。
+- **bucket 路径缺失或重复**：base 模式不自动添加 bucket，public endpoint 模式才按 path-style/virtual-host 做 bucket 寻址；检查 base 路径及 CDN origin/path 映射。virtual-host 的 `public_endpoint` 若已以 `<bucket>.` 开头，会在启动时被拒绝；bucket 只应出现在 `public_base_url` 中，path-style 模式才需要把 bucket 保留在 endpoint（通常体现在路径而非 host）。
+- **host 中 bucket 重复并报 `ERR_CERT_COMMON_NAME_INVALID`**：浏览器 URL 出现了 `<bucket>.<bucket>.<endpoint>`。把 `public_endpoint` 改为服务 endpoint（腾讯云 COS 为 `https://cos.<region>.myqcloud.com`），或把完整 bucket host 放进 `public_base_url`；启动校验会拒绝该错误配置。
 - **浏览器无法访问继承的附件 URL**：不要依赖仅内网可达的 `S3_ENDPOINT`，显式设置完整独立的 `S3_PUBLIC_ENDPOINT` 或 `S3_PUBLIC_BASE_URL`。
 - **lifecycle 后 MySQL 行仍在**：这是预期行为，provider 只清理对象，不清理索引。
 
