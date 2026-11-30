@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -43,13 +45,23 @@ func (r *testChunkReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+func useTestSpoolDir(t *testing.T) string {
+	t.Helper()
+	previous := spoolTempDir
+	spoolTempDir = t.TempDir()
+	t.Cleanup(func() { spoolTempDir = previous })
+	return spoolTempDir
+}
+
 func TestCallLogSpoolRoundTripAndCleanup(t *testing.T) {
+	dir := useTestSpoolDir(t)
 	spool := newCallLogSpool(4)
 	_, err := spool.Write([]byte("abcd"))
 	require.NoError(t, err)
 	_, err = spool.Write([]byte("ef"))
 	require.NoError(t, err)
 	require.NotEmpty(t, spool.path)
+	require.Equal(t, dir, filepath.Dir(spool.path))
 	require.Equal(t, int64(6), spool.size)
 	require.Nil(t, spool.Bytes())
 	spool.finish()
@@ -58,6 +70,72 @@ func TestCallLogSpoolRoundTripAndCleanup(t *testing.T) {
 	require.Equal(t, []byte("abcdef"), raw)
 	path := spool.path
 	spool.remove()
+	_, err = os.Stat(path)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestSpoolS3ReaderUsesDedicatedDirectory(t *testing.T) {
+	dir := useTestSpoolDir(t)
+	file, size, err := spoolS3Reader(strings.NewReader("streamed body"))
+	require.NoError(t, err)
+	require.Equal(t, int64(len("streamed body")), size)
+	require.Equal(t, dir, filepath.Dir(file.Name()))
+	require.NoError(t, file.Close())
+	removeSpoolFile(file.Name())
+}
+
+func TestCleanupSpoolDirectoryBestEffort(t *testing.T) {
+	dir := useTestSpoolDir(t)
+	stale := filepath.Join(dir, "nanollm-call-log-stale.json")
+	require.NoError(t, os.WriteFile(stale, []byte("stale"), 0o600))
+	blocked := filepath.Join(dir, "non-empty-directory")
+	require.NoError(t, os.Mkdir(blocked, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(blocked, "entry"), []byte("x"), 0o600))
+	outside := filepath.Join(t.TempDir(), "unrelated.tmp")
+	require.NoError(t, os.WriteFile(outside, []byte("keep"), 0o600))
+
+	var logs bytes.Buffer
+	previousLogWriter := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previousLogWriter) })
+	cleanupSpoolDirectory()
+
+	_, err := os.Stat(stale)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Stat(outside)
+	require.NoError(t, err, "startup cleanup must not scan the parent temp directory")
+	require.Contains(t, logs.String(), "spool cleanup remove")
+	require.Contains(t, logs.String(), blocked)
+}
+
+func TestCallLogSpoolRemoveLogsFailure(t *testing.T) {
+	blocked := filepath.Join(useTestSpoolDir(t), "non-empty-directory")
+	require.NoError(t, os.Mkdir(blocked, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(blocked, "entry"), []byte("x"), 0o600))
+	var logs bytes.Buffer
+	previousLogWriter := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previousLogWriter) })
+
+	spool := &callLogSpool{path: blocked}
+	spool.remove()
+	require.Contains(t, logs.String(), "spool remove")
+	require.Contains(t, logs.String(), blocked)
+}
+
+func TestCallLogSpoolReleaseLeavesWorkerOwnership(t *testing.T) {
+	useTestSpoolDir(t)
+	spool := newCallLogSpool(0)
+	_, err := spool.Write([]byte("worker owned"))
+	require.NoError(t, err)
+	path := spool.path
+	require.NotEmpty(t, path)
+	spool.release()
+	require.Empty(t, spool.path)
+	spool.remove()
+	_, err = os.Stat(path)
+	require.NoError(t, err, "the request side must not remove a released worker-owned file")
+	removeArchivedResponseFile(path)
 	_, err = os.Stat(path)
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
@@ -105,6 +183,7 @@ func TestProxySSEResponseBytesUseRawUpstreamTranscript(t *testing.T) {
 }
 
 func TestProxyLargeJSONResponseSpoolsWithoutTruncation(t *testing.T) {
+	useTestSpoolDir(t)
 	largeText := bytes.Repeat([]byte("x"), maxInlineDetailBytes+1024)
 	response := make([]byte, 0, len(largeText)+96)
 	response = append(response, `{"data":"`...)

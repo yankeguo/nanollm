@@ -1,7 +1,7 @@
 import type { ComponentChildren } from "preact";
 import type { PageData } from "../types";
 import type { Fetch } from "../lib/data";
-import { AdminShell } from "../components/Nav";
+import { AdminShell, PageError } from "../components/Nav";
 import { DetailBody } from "../components/DetailBody";
 import { CallFiles } from "../components/CallFiles";
 import { TokenBar } from "../components/TokenBar";
@@ -12,8 +12,14 @@ function Field({ label, children }: { label: string; children: ComponentChildren
 }
 
 export function DetailPage({ initial, fetchImpl }: { initial: PageData; fetchImpl?: Fetch }) {
-  if (!initial.detail) throw new Error("detail data is missing");
   const detail = initial.detail;
+  if (!detail) {
+    return (
+      <AdminShell title={initial.title} nav="calls" usageURL={initial.usage_url} callsURL={initial.calls_url}>
+        <PageError message="detail data is missing" />
+      </AdminShell>
+    );
+  }
   const call = detail.call;
   const pageURL = window.location.pathname + window.location.search;
   return (

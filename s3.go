@@ -229,24 +229,24 @@ func makeS3BodySeekable(input *s3.PutObjectInput) (func(), error) {
 	input.ContentLength = aws.Int64(size)
 	return func() {
 		_ = file.Close()
-		_ = os.Remove(file.Name())
+		removeSpoolFile(file.Name())
 	}, nil
 }
 
 func spoolS3Reader(body io.Reader) (*os.File, int64, error) {
-	file, err := os.CreateTemp("", "nanollm-s3-put-*")
+	file, err := createSpoolFile("nanollm-s3-put-*")
 	if err != nil {
 		return nil, 0, err
 	}
 	size, err := io.Copy(file, body)
 	if err != nil {
 		_ = file.Close()
-		_ = os.Remove(file.Name())
+		removeSpoolFile(file.Name())
 		return nil, 0, err
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		_ = file.Close()
-		_ = os.Remove(file.Name())
+		removeSpoolFile(file.Name())
 		return nil, 0, err
 	}
 	return file, size, nil
@@ -276,7 +276,7 @@ func (o *ObjectStore) PutJSONReader(ctx context.Context, key string, body io.Rea
 		}
 		defer func() {
 			_ = file.Close()
-			_ = os.Remove(file.Name())
+			removeSpoolFile(file.Name())
 		}()
 		body = file
 		size = measured
@@ -493,7 +493,31 @@ func (o *ObjectStore) PutFile(ctx context.Context, sha, mime string, body io.Rea
 	if !isS3NotFound(err) {
 		return o.wrapError("head", objectKey, err)
 	}
-	return o.Put(ctx, key, mime, body, size)
+	contentType, contentDisposition := attachmentObjectHeaders(mime)
+	input := &s3.PutObjectInput{
+		Bucket:        aws.String(o.bucket),
+		Key:           aws.String(objectKey),
+		Body:          body,
+		ContentType:   aws.String(contentType),
+		ContentLength: aws.Int64(size),
+	}
+	if size < 0 {
+		input.ContentLength = nil
+	}
+	if contentDisposition != "" {
+		input.ContentDisposition = aws.String(contentDisposition)
+	}
+	return o.put(ctx, input)
+}
+
+// attachmentObjectHeaders prevents a client-supplied active MIME type from
+// becoming executable browser content on the public/presigned S3 origin.
+func attachmentObjectHeaders(mime string) (contentType, contentDisposition string) {
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	if inlineFileMime(mime) {
+		return mime, ""
+	}
+	return "application/octet-stream", "attachment"
 }
 
 func (o *ObjectStore) objectKey(key string) (string, error) {

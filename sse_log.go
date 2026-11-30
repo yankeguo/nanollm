@@ -7,26 +7,34 @@ import (
 	"strings"
 )
 
+// sseLogMergeBudget bounds each coalesced run. Concatenating JSON strings
+// requires re-encoding the accumulated value, so an unbounded run would retain
+// the full transcript and do quadratic work; flushing a run makes both memory
+// and per-byte merge work independent of transcript length.
+const sseLogMergeBudget = 64 << 10
+
 // sseLogWriter copies an SSE transcript for the call log, coalescing
 // consecutive same-type text/argument deltas. Write never returns a short
 // write or an error so it is safe on io.MultiWriter beside the client copy.
 type sseLogWriter struct {
-	out     io.Writer
-	carry   []byte
-	acc     []byte
-	pending *pendingSSE
+	out         io.Writer
+	carry       []byte
+	acc         []byte
+	pending     *pendingSSE
+	mergeBudget int
 }
 
 type pendingSSE struct {
-	raw    []byte
-	event  string
-	obj    map[string]json.RawMessage
-	key    string
-	merged bool
+	raw      []byte
+	event    string
+	obj      map[string]json.RawMessage
+	key      string
+	rawBytes int
+	merged   bool
 }
 
 func newSSELogWriter(out io.Writer) *sseLogWriter {
-	return &sseLogWriter{out: out}
+	return &sseLogWriter{out: out, mergeBudget: sseLogMergeBudget}
 }
 
 func (w *sseLogWriter) Write(p []byte) (int, error) {
@@ -83,14 +91,28 @@ func (w *sseLogWriter) handleEvent(raw []byte) {
 		w.writeOut(raw)
 		return
 	}
+	budget := w.mergeBudget
+	if budget <= 0 {
+		budget = sseLogMergeBudget
+	}
+	if len(raw) > budget {
+		// A single large event cannot benefit from bounded coalescing. Preserve
+		// it byte-for-byte instead of retaining it as a new pending run.
+		w.flushPending()
+		w.writeOut(raw)
+		return
+	}
 	// mergeSSE only mutates the pending object, never obj, so a failed merge
-	// can still start a new pending run with the current event.
-	if w.pending != nil && w.pending.key == key && mergeSSE(w.pending.obj, obj) {
+	// can still start a new pending run with the current event. Account for all
+	// source events, not only delta text, to bound metadata and arguments too.
+	if w.pending != nil && w.pending.key == key &&
+		w.pending.rawBytes+len(raw) <= budget && mergeSSE(w.pending.obj, obj) {
+		w.pending.rawBytes += len(raw)
 		w.pending.merged = true
 		return
 	}
 	w.flushPending()
-	w.pending = &pendingSSE{raw: raw, event: eventName, obj: obj, key: key}
+	w.pending = &pendingSSE{raw: raw, event: eventName, obj: obj, key: key, rawBytes: len(raw)}
 }
 
 func (w *sseLogWriter) flushPending() {

@@ -82,6 +82,14 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
+	if !s.adminCookieValid(r) {
+		http.Redirect(w, r, "/login", http.StatusFound)
+		return
+	}
+	if !adminLogoutSameOrigin(r) {
+		http.Error(w, "cross-site logout rejected", http.StatusForbidden)
+		return
+	}
 	s.clearAdminCookie(w, r)
 	http.Redirect(w, r, "/login", http.StatusFound)
 }
@@ -163,12 +171,12 @@ func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
 	}
 	var prev, next string
 	if page > 1 {
-		prev = pagerURL(f, page-1)
+		prev = pagerURL(f, int64(page-1))
 	}
-	if offset+len(rows) < int(total) {
-		next = pagerURL(f, page+1)
+	if int64(offset+len(rows)) < total {
+		next = pagerURL(f, int64(page+1))
 	}
-	totalPages := int((total + adminPageSize - 1) / adminPageSize)
+	totalPages := (total + adminPageSize - 1) / adminPageSize
 	if totalPages < 1 {
 		totalPages = 1
 	}
@@ -206,7 +214,7 @@ func (s *Server) handleAdminCall(w http.ResponseWriter, r *http.Request) {
 	}
 	f := parseAdminFilter(r.URL.Query(), time.Now().UTC(), "calls")
 	page := clampAdminPage(r.URL.Query().Get("page"))
-	detail.BackURL = pagerURL(f, page)
+	detail.BackURL = pagerURL(f, int64(page))
 	data := newAdminPageData("detail", "nanollm admin — call "+detail.Call.ID, "calls", f)
 	data.Detail = &detail
 	s.renderAdmin(w, r, data)
@@ -233,7 +241,7 @@ func readStoreObject(r *http.Request, store CallDetailStore, key string, maxByte
 }
 
 func writeAdminStoreError(w http.ResponseWriter, key string, err error) {
-	if errors.Is(err, ErrS3Missing) || errors.Is(err, ErrS3DetailDisabled) {
+	if errors.Is(err, ErrS3Missing) {
 		http.Error(w, "s3_missing: "+key, http.StatusNotFound)
 		return
 	}

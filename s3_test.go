@@ -255,6 +255,7 @@ func TestObjectStorePublicURLIPv4UsesPathStyle(t *testing.T) {
 }
 
 func TestObjectStorePutJSONAndGet(t *testing.T) {
+	useTestSpoolDir(t)
 	backend := newTestS3Backend("test-bucket")
 	server := httptest.NewServer(backend)
 	defer server.Close()
@@ -317,6 +318,7 @@ func TestObjectStorePutJSONBelowThreshold(t *testing.T) {
 }
 
 func TestObjectStorePutJSONReaderUnknownLengthHonorsThreshold(t *testing.T) {
+	useTestSpoolDir(t)
 	backend := newTestS3Backend("test-bucket")
 	server := httptest.NewServer(backend)
 	defer server.Close()
@@ -346,6 +348,7 @@ func TestObjectStorePutJSONReaderUnknownLengthHonorsThreshold(t *testing.T) {
 }
 
 func TestObjectStorePutLargeOnePassStream(t *testing.T) {
+	useTestSpoolDir(t)
 	backend := newTestS3Backend("test-bucket")
 	server := httptest.NewServer(backend)
 	defer server.Close()
@@ -379,6 +382,26 @@ func TestObjectStorePutFileDeduplicates(t *testing.T) {
 	object := backend.object(t, "files/"+sha)
 	assert.Equal(t, body, object.body)
 	assert.Equal(t, "image/png", object.contentType)
+	assert.Empty(t, object.contentDisposition)
+}
+
+func TestObjectStorePutFileForcesUnsafeMIMEAttachment(t *testing.T) {
+	for _, mime := range []string{"image/svg+xml", "text/html", "text/plain", "application/json", "image/tiff", ""} {
+		t.Run(mime, func(t *testing.T) {
+			backend := newTestS3Backend("test-bucket")
+			server := httptest.NewServer(backend)
+			defer server.Close()
+			store, err := NewObjectStore(testS3Config(server.URL))
+			require.NoError(t, err)
+
+			body := []byte("client supplied bytes for " + mime)
+			sha := fmt.Sprintf("%x", sha256.Sum256(body))
+			require.NoError(t, store.PutFile(context.Background(), sha, mime, bytes.NewReader(body), int64(len(body))))
+			object := backend.object(t, "files/"+sha)
+			assert.Equal(t, "application/octet-stream", object.contentType)
+			assert.Equal(t, "attachment", object.contentDisposition)
+		})
+	}
 }
 
 func TestObjectStoreGetMissing(t *testing.T) {
@@ -428,10 +451,11 @@ func TestObjectStoreErrorsRedactCredentials(t *testing.T) {
 }
 
 type testS3Object struct {
-	body            []byte
-	contentType     string
-	contentEncoding string
-	streamed        bool
+	body               []byte
+	contentType        string
+	contentEncoding    string
+	contentDisposition string
+	streamed           bool
 }
 
 type testS3Backend struct {
@@ -504,10 +528,11 @@ func (b *testS3Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		b.mu.Lock()
 		b.objects[key] = testS3Object{
-			body:            body,
-			contentType:     r.Header.Get("Content-Type"),
-			contentEncoding: strings.Join(kept, ","),
-			streamed:        r.ContentLength < 0,
+			body:               body,
+			contentType:        r.Header.Get("Content-Type"),
+			contentEncoding:    strings.Join(kept, ","),
+			contentDisposition: r.Header.Get("Content-Disposition"),
+			streamed:           r.ContentLength < 0,
 		}
 		b.mu.Unlock()
 		w.Header().Set("ETag", `"test-etag"`)
@@ -525,6 +550,9 @@ func (b *testS3Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", object.contentType)
 		if object.contentEncoding != "" {
 			w.Header().Set("Content-Encoding", object.contentEncoding)
+		}
+		if object.contentDisposition != "" {
+			w.Header().Set("Content-Disposition", object.contentDisposition)
 		}
 		w.Header().Set("ETag", `"test-etag"`)
 		w.WriteHeader(http.StatusOK)

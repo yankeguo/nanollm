@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -288,10 +289,10 @@ func mergeOption(opts []string, extra string) []string {
 	return append([]string{extra}, opts...)
 }
 
-func pagerURL(f adminFilter, page int) string {
+func pagerURL(f adminFilter, page int64) string {
 	v := f.values("calls")
 	if page > 1 {
-		v.Set("page", strconv.Itoa(page))
+		v.Set("page", strconv.FormatInt(page, 10))
 	}
 	enc := v.Encode()
 	if enc == "" {
@@ -303,7 +304,7 @@ func pagerURL(f adminFilter, page int) string {
 // pagerItem is one slot of the calls pager: either a numbered page link or an
 // ellipsis gap.
 type pagerItem struct {
-	Num    int    `json:"num"`
+	Num    int64  `json:"num"`
 	URL    string `json:"url"`
 	Active bool   `json:"active"`
 	Gap    bool   `json:"gap"`
@@ -311,23 +312,29 @@ type pagerItem struct {
 
 // pagerItems builds a compact numbered window around page: the first and last
 // page plus current ±2, with ellipsis gaps between runs.
-func pagerItems(f adminFilter, page, totalPages int) []pagerItem {
-	show := map[int]bool{1: true, totalPages: true}
-	for p := page - 2; p <= page+2; p++ {
+func pagerItems(f adminFilter, page int, totalPages int64) []pagerItem {
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	show := map[int64]bool{1: true, totalPages: true}
+	current := int64(page)
+	for p := current - 2; p <= current+2; p++ {
 		if p >= 1 && p <= totalPages {
 			show[p] = true
 		}
 	}
-	var items []pagerItem
-	prev := 0
-	for p := 1; p <= totalPages; p++ {
-		if !show[p] {
-			continue
-		}
+	pages := make([]int64, 0, len(show))
+	for p := range show {
+		pages = append(pages, p)
+	}
+	slices.Sort(pages)
+	items := make([]pagerItem, 0, len(pages)+2)
+	var prev int64
+	for _, p := range pages {
 		if prev > 0 && p-prev > 1 {
 			items = append(items, pagerItem{Gap: true})
 		}
-		items = append(items, pagerItem{Num: p, URL: pagerURL(f, p), Active: p == page})
+		items = append(items, pagerItem{Num: p, URL: pagerURL(f, p), Active: p == current})
 		prev = p
 	}
 	return items

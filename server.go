@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"gorm.io/gorm"
 )
@@ -83,7 +85,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /ollama.com/api/chat", ochat)
 	sysone := s.requireAPIKey(&Proxy{Config: s.Config, Client: s.Client, Logger: s.Logger, Protocol: protocolTypeSafeSystemOne}, protocolTypeSafeSystemOne)
 	mux.Handle("POST /api.typesafe.ai/v1/systemone", sysone)
-	return withSecurityHeaders(mux, s.storePublicOrigin())
+	return withSecurityHeaders(mux, s.storePublicOrigin(), s.adminCookieValid)
 }
 
 // isAdminPage reports whether a path serves the cookie-authenticated
@@ -93,22 +95,37 @@ func isAdminPage(path string) bool {
 		return true
 	}
 	for _, prefix := range []string{"/usage", "/calls", "/files", "/login", "/logout"} {
-		if strings.HasPrefix(path, prefix) {
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
 			return true
 		}
 	}
 	return false
 }
 
-func withSecurityHeaders(next http.Handler, publicOrigins ...string) http.Handler {
-	mediaSources := "'self'"
-	imageSources := "'self' data:"
-	connectSources := "'self'"
-	if len(publicOrigins) > 0 && strings.TrimSpace(publicOrigins[0]) != "" {
-		origin := strings.TrimSpace(publicOrigins[0])
-		mediaSources += " " + origin
-		imageSources += " " + origin
-		connectSources += " " + origin
+// validCSPOrigin admits only an absolute HTTP(S) origin. In particular, never
+// interpolate CSP delimiters, quotes, backslashes, or whitespace from config.
+func validCSPOrigin(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	for _, r := range origin {
+		if unicode.IsSpace(r) {
+			return false
+		}
+		switch r {
+		case ';', ',', '\'', '"', '\\':
+			return false
+		}
+	}
+	parsed, err := url.Parse(origin)
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") &&
+		parsed.Host != "" && parsed.User == nil && parsed.Path == "" &&
+		parsed.RawQuery == "" && parsed.Fragment == ""
+}
+
+func withSecurityHeaders(next http.Handler, publicOrigin string, authenticated func(*http.Request) bool) http.Handler {
+	if !validCSPOrigin(publicOrigin) {
+		publicOrigin = ""
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
@@ -116,6 +133,16 @@ func withSecurityHeaders(next http.Handler, publicOrigins ...string) http.Handle
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
 		if isAdminPage(r.URL.Path) {
+			mediaSources := "'self'"
+			imageSources := "'self' data:"
+			connectSources := "'self'"
+			// Public infrastructure details are exposed only after the admin
+			// session has been authenticated, never on login or auth redirects.
+			if publicOrigin != "" && authenticated != nil && authenticated(r) {
+				mediaSources += " " + publicOrigin
+				imageSources += " " + publicOrigin
+				connectSources += " " + publicOrigin
+			}
 			h.Set("Cache-Control", "no-store")
 			h.Set("Content-Security-Policy", strings.Join([]string{
 				"default-src 'none'",

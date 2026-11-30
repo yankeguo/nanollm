@@ -2,8 +2,52 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"log"
 	"os"
+	"path/filepath"
 )
+
+// spoolTempDir is package-owned so startup cleanup never scans the system temp
+// directory. Tests replace it with an isolated directory before creating spool
+// files. main cleans it before the async archive worker can own any files.
+var spoolTempDir = filepath.Join(os.TempDir(), "nanollm-spool")
+
+func createSpoolFile(pattern string) (*os.File, error) {
+	if err := os.MkdirAll(spoolTempDir, 0o700); err != nil {
+		return nil, err
+	}
+	return os.CreateTemp(spoolTempDir, pattern)
+}
+
+// cleanupSpoolDirectory removes stale files left by an unclean process exit.
+// It is deliberately best-effort: a cleanup failure must not prevent startup,
+// and one bad entry must not stop the remaining entries from being removed.
+func cleanupSpoolDirectory() {
+	entries, err := os.ReadDir(spoolTempDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		log.Printf("WARN: spool cleanup read %q failed: %v", spoolTempDir, err)
+		return
+	}
+	for _, entry := range entries {
+		path := filepath.Join(spoolTempDir, entry.Name())
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("WARN: spool cleanup remove %q failed: %v", path, err)
+		}
+	}
+}
+
+func removeSpoolFile(path string) {
+	if path == "" {
+		return
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("WARN: spool remove %q failed: %v", path, err)
+	}
+}
 
 // callLogSpool keeps small responses in memory and spills larger transcripts to
 // a disposable file. Logging I/O failures are recorded but never fail the
@@ -36,7 +80,7 @@ func (s *callLogSpool) Write(p []byte) (int, error) {
 		return n, nil
 	}
 	if s.file == nil {
-		file, err := os.CreateTemp("", "nanollm-call-log-*.json")
+		file, err := createSpoolFile("nanollm-call-log-*.json")
 		if err != nil {
 			s.err = err
 			return n, nil
@@ -81,7 +125,5 @@ func (s *callLogSpool) release() {
 
 func (s *callLogSpool) remove() {
 	s.finish()
-	if s.path != "" {
-		_ = os.Remove(s.path)
-	}
+	removeSpoolFile(s.path)
 }

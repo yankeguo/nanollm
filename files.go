@@ -99,6 +99,24 @@ func fileKind(mime string) string {
 	}
 }
 
+// inlineFileMime reports whether an attachment may be rendered inline by the
+// admin browser. MIME types are client-controlled, so this is an allowlist, not
+// a media-prefix check: SVG, HTML, text, and unknown formats must download as
+// application/octet-stream instead of inheriting a scriptable content type.
+func inlineFileMime(mime string) bool {
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	if strings.HasPrefix(mime, "audio/") {
+		return true
+	}
+	switch mime {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif",
+		"video/mp4", "video/webm", "video/ogg",
+		"application/pdf":
+		return true
+	}
+	return false
+}
+
 func extractFiles(body []byte) ([]byte, []extractedFile) {
 	if len(body) == 0 {
 		return body, nil

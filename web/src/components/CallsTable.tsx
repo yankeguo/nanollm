@@ -4,15 +4,20 @@ import { callErrorClass, formatMs, formatNum, formatSpeed, LocalTime, statusClas
 import { TokenBar } from "./TokenBar";
 
 function PageLink({ url, current, navigate, children, label }: { url: string; current?: boolean; navigate: (url: string) => void; children: ComponentChildren; label?: string }) {
-  const disabled = !url;
+  const disabled = !url || current;
   return (
     <a
       class={`page-btn${disabled ? " page-btn-disabled" : ""}${current ? " page-btn-active" : ""}`}
       href={url || "#"}
       aria-label={label}
       aria-current={current ? "page" : undefined}
+      aria-disabled={disabled ? "true" : undefined}
       onClick={(event) => {
-        if (disabled || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        if (disabled) {
+          event.preventDefault();
+          return;
+        }
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault();
         navigate(url);
       }}

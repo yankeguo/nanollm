@@ -27,7 +27,8 @@ export function DetailBody({
       return () => { active = false; };
     }
     setLoading(true);
-    void fetchDetailBody(kind, detail, pageURL, fetchImpl)
+    const controller = new AbortController();
+    void fetchDetailBody(kind, detail, pageURL, fetchImpl, controller.signal)
       .then((result) => {
         if (active) setText(result.text);
       })
@@ -39,6 +40,7 @@ export function DetailBody({
       });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [kind, detail, pageURL, fetchImpl]);
   const title = kind === "request" ? "Request JSON" : "Response JSON";

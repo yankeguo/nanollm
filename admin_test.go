@@ -132,10 +132,46 @@ func TestAdminLoginPage(t *testing.T) {
 	require.Contains(t, rec.Body.String(), `"page":"login"`)
 }
 
-func TestAdminLogoutClearsCookieWithoutSession(t *testing.T) {
-	h := NewServer(adminTestCfg(), nil, nil).Handler()
+func TestAdminLogoutRequiresSessionAndSameOrigin(t *testing.T) {
+	cfg := adminTestCfg()
+	h := NewServer(cfg, nil, nil).Handler()
+
+	// An unauthenticated POST is an idempotent navigation, not a Set-Cookie
+	// endpoint that a cross-site response can use to clear a session.
 	req := httptest.NewRequest(http.MethodPost, "/logout", nil)
 	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusFound, rec.Code)
+	require.Equal(t, "/login", rec.Header().Get("Location"))
+	require.Empty(t, rec.Result().Cookies())
+
+	for _, tc := range []struct {
+		name   string
+		origin string
+		site   string
+	}{
+		{name: "cross-site origin", origin: "https://attacker.example"},
+		{name: "cross-site fetch metadata", site: "cross-site"},
+		{name: "same-site is not same-origin", site: "same-site"},
+		{name: "scheme mismatch", origin: "https://example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/logout", nil)
+			addAdminTestCookie(req, cfg)
+			req.Header.Set("Origin", tc.origin)
+			req.Header.Set("Sec-Fetch-Site", tc.site)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusForbidden, rec.Code)
+			require.Empty(t, rec.Result().Cookies())
+		})
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/logout", nil)
+	addAdminTestCookie(req, cfg)
+	req.Header.Set("Origin", "http://example.com")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusFound, rec.Code)
 	require.Equal(t, "/login", rec.Header().Get("Location"))
@@ -147,6 +183,55 @@ func TestAdminLogoutClearsCookieWithoutSession(t *testing.T) {
 	}
 	require.NotNil(t, cookie)
 	require.True(t, cookie.MaxAge < 0)
+}
+
+func TestAdminExpiredSessionJSONGets401(t *testing.T) {
+	h := NewServer(adminTestCfg(), nil, nil).Handler()
+	req := httptest.NewRequest(http.MethodGet, "/usage", nil)
+	req.Header.Set("Accept", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusUnauthorized, rec.Code)
+	require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+	require.Empty(t, rec.Header().Get("Location"))
+	require.JSONEq(t, `{"error":"admin session required"}`, rec.Body.String())
+}
+
+func TestAdminPagePathBoundaries(t *testing.T) {
+	for _, path := range []string{"/", "/usage", "/calls", "/calls/01J4ZQ7K6N4W8F3R2T5Y8M9P0A", "/files/abc", "/login", "/logout"} {
+		require.True(t, isAdminPage(path), path)
+	}
+	for _, path := range []string{"/usageevil", "/callsx", "/filesevil", "/loginevil", "/logoutx", "/healthz", "/static/main.js"} {
+		require.False(t, isAdminPage(path), path)
+	}
+}
+
+func TestAdminCSPRejectsHostilePublicOrigins(t *testing.T) {
+	hostile := []string{
+		"https://public.example.com;script-src-elem *",
+		"https://public.example.com,script-src-elem *",
+		"https://public.example.com/script",
+		" https://public.example.com",
+		"https://public.example.com\t",
+		"https://public.example.com'",
+		"https://public.example.com\"",
+		`https://public.example.com\script-src-elem *`,
+		"javascript:alert(1)",
+	}
+	for _, origin := range hostile {
+		t.Run(origin, func(t *testing.T) {
+			h := withSecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}), origin, func(*http.Request) bool { return true })
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/login", nil))
+			csp := rec.Header().Get("Content-Security-Policy")
+			require.NotContains(t, csp, "public.example.com")
+			require.NotContains(t, csp, "script-src-elem")
+			require.Contains(t, csp, "connect-src 'self';")
+		})
+	}
+	require.True(t, validCSPOrigin("https://public.example.com"))
 }
 
 func TestAdminSecurityHeaders(t *testing.T) {
@@ -435,7 +520,7 @@ func TestPagerItems(t *testing.T) {
 			if it.Gap {
 				out = append(out, "…")
 			} else {
-				out = append(out, it.Num)
+				out = append(out, int(it.Num))
 			}
 		}
 		return out
@@ -452,4 +537,15 @@ func TestPagerItems(t *testing.T) {
 	require.True(t, items[1].Active)
 	require.Equal(t, "/calls?model=fast", items[0].URL)
 	require.Equal(t, "/calls?model=fast&page=3", items[2].URL)
+}
+
+func TestPagerItemsLocalAnd32BitSafe(t *testing.T) {
+	f := adminFilter{}
+	const lastPage = int64(1<<31 + 17)
+	items := pagerItems(f, 1, lastPage)
+	require.LessOrEqual(t, len(items), 8)
+	last := items[len(items)-1]
+	require.Equal(t, lastPage, last.Num)
+	require.Equal(t, "/calls?page=2147483665", last.URL)
+	require.Equal(t, []pagerItem{{Num: 1, URL: "/calls", Active: true}}, pagerItems(f, 1, 0))
 }

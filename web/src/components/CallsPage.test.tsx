@@ -98,6 +98,46 @@ describe("Calls filters", () => {
     expect(reload).toHaveBeenCalledTimes(0);
   });
 
+  test("disabled and current pager links never navigate, even with modified clicks", async () => {
+    const initial = callsPage();
+    initial.calls!.total_pages = 2;
+    initial.calls!.next = "/calls?page=2";
+    initial.calls!.pages = [
+      { num: 1, url: "/calls", active: true, gap: false },
+      { num: 2, url: "/calls?page=2", active: false, gap: false },
+    ];
+    const fetchMock = mock(async () => jsonResponse(callsPage()));
+    const pushStateDescriptor = Object.getOwnPropertyDescriptor(window.history, "pushState");
+    const pushState = mock(window.history.pushState.bind(window.history));
+    Object.defineProperty(window.history, "pushState", { configurable: true, writable: true, value: pushState });
+    try {
+      await act(async () => {
+        render(<CallsPage initial={initial} fetchImpl={fetchMock as unknown as typeof fetch} />, container);
+        await tick();
+      });
+
+      const newer = container.querySelector<HTMLAnchorElement>("a[aria-label='Newer']")!;
+      expect(newer.getAttribute("aria-disabled")).toBe("true");
+      const disabledClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ctrlKey: true });
+      newer.dispatchEvent(disabledClick);
+      expect(disabledClick.defaultPrevented).toBe(true);
+
+      const current = container.querySelector<HTMLAnchorElement>("a[aria-current='page']")!;
+      expect(current.getAttribute("aria-disabled")).toBe("true");
+      const currentClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+      await act(async () => {
+        current.dispatchEvent(currentClick);
+        await tick();
+        await tick();
+      });
+      expect(currentClick.defaultPrevented).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(0);
+      expect(pushState).toHaveBeenCalledTimes(0);
+    } finally {
+      if (pushStateDescriptor) Object.defineProperty(window.history, "pushState", pushStateDescriptor);
+    }
+  });
+
   test("pager links also update through the client router", async () => {
     const initial = callsPage();
     initial.calls!.total_pages = 2;

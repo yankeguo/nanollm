@@ -4,6 +4,7 @@ import (
 	"embed"
 	"io/fs"
 	"net/http"
+	"path"
 	"strings"
 )
 
@@ -69,12 +70,45 @@ func cssAsset(name string) string {
 	return "/static/" + name + ".css"
 }
 
-// staticHandler serves the embedded bundles. Hashed names are immutable, so
-// responses are cached aggressively.
+// hashedStaticAsset reports whether the final path segment carries an esbuild
+// content hash. Only those immutable bytes receive a year-long cache policy.
+func hashedStaticAsset(name string) bool {
+	base := path.Base(name)
+	ext := path.Ext(base)
+	if ext != ".js" && ext != ".css" {
+		return false
+	}
+	stem := strings.TrimSuffix(base, ext)
+	sep := strings.LastIndexByte(stem, '-')
+	if sep <= 0 || len(stem)-sep-1 < 8 {
+		return false
+	}
+	for _, r := range stem[sep+1:] {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// staticHandler serves only regular embedded files. Directory listings and
+// missing/unhashed fallback names never receive an immutable error response.
 func staticHandler() http.Handler {
 	files := http.StripPrefix("/static/", http.FileServerFS(staticDir()))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		name := strings.TrimPrefix(r.URL.Path, "/static/")
+		if name == "" || strings.HasSuffix(name, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		info, err := fs.Stat(staticDir(), name)
+		if err != nil || !info.Mode().IsRegular() {
+			http.NotFound(w, r)
+			return
+		}
+		if hashedStaticAsset(name) {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
 		files.ServeHTTP(w, r)
 	})
 }

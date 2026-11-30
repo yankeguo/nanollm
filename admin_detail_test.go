@@ -197,12 +197,43 @@ func TestAdminDetailProxyDisabledEnabledAndStreaming(t *testing.T) {
 	store.mu.Unlock()
 }
 
-func TestAdminCSPIncludesPublicOriginForDirectFetch(t *testing.T) {
+func TestAdminDetailUsesManifestInsteadOfS3MissingAsCommitMark(t *testing.T) {
+	s, store, call, _, _ := newAdminDetailTestServer(t, false)
+
+	// A lost error response/UPDATE may leave the advisory flag true even when
+	// the complete manifest exists; the committed manifest remains readable.
+	require.NoError(t, s.DB.Model(&LLMCallIndex{}).Where("id = ?", call.ID).UpdateColumn("s3_missing", true).Error)
+	rec := httptest.NewRecorder()
+	s.handleAdminCall(rec, detailRequest("application/json"))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// A kill before meta.json/the flag UPDATE can produce the opposite shape.
+	// Missing meta is still 404 even though s3_missing is false.
+	store.mu.Lock()
+	delete(store.objects, call.S3Prefix+"/meta.json")
+	store.mu.Unlock()
+	require.NoError(t, s.DB.Model(&LLMCallIndex{}).Where("id = ?", call.ID).UpdateColumn("s3_missing", false).Error)
+	rec = httptest.NewRecorder()
+	s.handleAdminCall(rec, detailRequest("application/json"))
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	require.Contains(t, rec.Body.String(), "s3_missing")
+}
+
+func TestAdminCSPIncludesPublicOriginOnlyAfterAuthentication(t *testing.T) {
 	s, _, _, _, _ := newAdminDetailTestServer(t, false)
+	handler := s.Handler()
 	req := httptest.NewRequest(http.MethodGet, "/login", nil)
 	rec := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rec, req)
+	handler.ServeHTTP(rec, req)
 	csp := rec.Header().Get("Content-Security-Policy")
+	require.NotContains(t, csp, "public.example.com")
+	require.Contains(t, csp, "connect-src 'self'")
+
+	req = httptest.NewRequest(http.MethodGet, "/usage", nil)
+	addAdminTestCookie(req, s.Config)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	csp = rec.Header().Get("Content-Security-Policy")
 	require.Contains(t, csp, "connect-src 'self' https://public.example.com")
 	require.Contains(t, csp, "img-src 'self' data: https://public.example.com")
 	require.Contains(t, csp, "media-src 'self' https://public.example.com")

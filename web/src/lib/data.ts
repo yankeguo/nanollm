@@ -9,11 +9,27 @@ export function readInitialData(): PageData {
   return JSON.parse(holder.textContent) as PageData;
 }
 
-export async function fetchPage(url: string, fetchImpl: Fetch = fetch): Promise<PageData> {
+export function assertAdminResponse(response: Response): void {
+  let loginRedirect = false;
+  if (response.redirected) {
+    try {
+      loginRedirect = new URL(response.url, window.location.origin).pathname === "/login";
+    } catch {
+      // A malformed response URL is handled by the normal HTTP/JSON checks.
+    }
+  }
+  if (response.status !== 401 && !loginRedirect) return;
+  window.location.assign("/login");
+  throw new Error("admin session expired");
+}
+
+export async function fetchPage(url: string, fetchImpl: Fetch = fetch, signal?: AbortSignal): Promise<PageData> {
   const response = await fetchImpl(url, {
     headers: { Accept: "application/json" },
     credentials: "same-origin",
+    signal,
   });
+  assertAdminResponse(response);
   if (!response.ok) throw new Error(`page request failed: HTTP ${response.status}`);
   return (await response.json()) as PageData;
 }
@@ -35,13 +51,7 @@ export function usePageData(initial: PageData, fetchImpl: Fetch = fetch) {
       setLoading(true);
       setError("");
       try {
-        const response = await fetchImpl(url, {
-          headers: { Accept: "application/json" },
-          credentials: "same-origin",
-          signal: controller.signal,
-        });
-        if (!response.ok) throw new Error(`page request failed: HTTP ${response.status}`);
-        const next = (await response.json()) as PageData;
+        const next = await fetchPage(url, fetchImpl, controller.signal);
         if (current === sequence.current) setData(next);
       } catch (err) {
         if (current === sequence.current && !controller.signal.aborted) {

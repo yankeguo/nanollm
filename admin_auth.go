@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -96,11 +97,40 @@ func (s *Server) adminCookieValid(r *http.Request) bool {
 func (s *Server) requireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.adminCookieValid(r) {
+			if acceptsAdminJSON(r) {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin session required"})
+				return
+			}
 			http.Redirect(w, r, "/login", http.StatusFound)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// adminLogoutSameOrigin rejects browser cross-site POSTs while allowing
+// non-browser clients that send neither Origin nor Fetch Metadata headers.
+func adminLogoutSameOrigin(r *http.Request) bool {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		parsed, err := url.Parse(origin)
+		if err != nil || parsed.Host == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" ||
+			!strings.EqualFold(parsed.Host, r.Host) {
+			return false
+		}
+		scheme := "http"
+		if cookieSecure(r) {
+			scheme = "https"
+		}
+		if parsed.Scheme != scheme {
+			return false
+		}
+	}
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "same-origin", "none":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) checkAdminLogin(user, pass string) bool {

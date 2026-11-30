@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -13,7 +14,31 @@ import (
 	gormmysql "gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
+	gormschema "gorm.io/gorm/schema"
 )
+
+func TestLLMCallIndexColumnTypes(t *testing.T) {
+	model, err := gormschema.Parse(&LLMCallIndex{}, &sync.Map{}, gormschema.NamingStrategy{})
+	require.NoError(t, err)
+	expected := map[string]string{
+		"created_at":      "datetime(3)",
+		"input_tokens":    "bigint",
+		"output_tokens":   "bigint",
+		"cache_tokens":    "bigint",
+		"uncached_tokens": "bigint",
+		"ttfb_ms":         "bigint",
+		"first_token_ms":  "bigint",
+		"http_status":     "int",
+		"request_bytes":   "bigint",
+		"response_bytes":  "bigint",
+		"file_count":      "int",
+	}
+	for column, want := range expected {
+		field := model.LookUpField(column)
+		require.NotNil(t, field, column)
+		require.Equal(t, want, string(field.DataType), column)
+	}
+}
 
 func TestNormalizeMySQLDSN(t *testing.T) {
 	out, err := normalizeMySQLDSN("user:pass@tcp(127.0.0.1:3306)/nanollm?charset=latin1&parseTime=false&loc=Local&time_zone=%27Asia%2FShanghai%27")

@@ -85,7 +85,7 @@ func TestAdminCallsJSONIncludesDetailURLs(t *testing.T) {
 	require.NotNil(t, page.Calls)
 	require.Equal(t, int64(51), page.Calls.Total)
 	require.Equal(t, 2, page.Calls.Page)
-	require.Equal(t, 2, page.Calls.TotalPages)
+	require.Equal(t, int64(2), page.Calls.TotalPages)
 	require.Len(t, page.Calls.Rows, 1)
 	require.Equal(t, "/calls/id-00?model=fast&page=2", page.Calls.Rows[0].DetailURL)
 	require.True(t, page.Calls.Rows[0].HasDetail)

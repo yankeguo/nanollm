@@ -18,6 +18,8 @@ import (
 )
 
 func main() {
+	cleanupSpoolDirectory()
+
 	var err error
 	defer func() {
 		if err == nil {

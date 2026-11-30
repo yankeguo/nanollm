@@ -176,6 +176,34 @@ func TestFileKind(t *testing.T) {
 	require.Equal(t, "file", fileKind("image/svg+xml"))
 }
 
+func TestInlineFileMime(t *testing.T) {
+	for _, mime := range []string{
+		"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif",
+		"video/mp4", "video/webm", "video/ogg",
+		"audio/wav", "audio/mpeg", "application/pdf", " IMAGE/PNG ",
+	} {
+		require.True(t, inlineFileMime(mime), mime)
+	}
+	for _, mime := range []string{
+		"", "text/html", "text/plain", "image/svg+xml", "application/xhtml+xml",
+		"application/javascript", "application/octet-stream", "image/tiff", "video/avi",
+	} {
+		require.False(t, inlineFileMime(mime), mime)
+	}
+}
+
+func TestAttachmentObjectHeaders(t *testing.T) {
+	contentType, disposition := attachmentObjectHeaders(" IMAGE/PNG ")
+	require.Equal(t, "image/png", contentType)
+	require.Empty(t, disposition)
+
+	for _, mime := range []string{"image/svg+xml", "text/html", "text/plain", "application/json", "", "image/tiff"} {
+		contentType, disposition = attachmentObjectHeaders(mime)
+		require.Equal(t, "application/octet-stream", contentType, mime)
+		require.Equal(t, "attachment", disposition, mime)
+	}
+}
+
 func TestRetainableBlob(t *testing.T) {
 	require.False(t, retainableBlob(nil))
 	require.False(t, retainableBlob(make([]byte, maxInlineDetailBytes+1)))

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import Chart, { type ChartConfiguration } from "chart.js/auto";
 import type { UsageChart } from "../types";
 
@@ -19,6 +19,8 @@ const legend = { labels: { usePointStyle: true, pointStyle: "circle", boxWidth: 
 Chart.defaults.color = "#71717a";
 Chart.defaults.borderColor = "#27272a";
 
+type ChartConfigFactory = (element: HTMLCanvasElement) => ChartConfiguration;
+
 function ChartPanel({
   title,
   description,
@@ -32,7 +34,7 @@ function ChartPanel({
   icon: string;
   emptyText: string;
   hasData: boolean;
-  config: (element: HTMLCanvasElement) => ChartConfiguration;
+  config: ChartConfigFactory;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [empty, setEmpty] = useState(!hasData);
@@ -71,7 +73,33 @@ const any = (series: number[]) => series.some((value) => value > 0);
 
 export function UsageCharts({ data }: { data: UsageChart }) {
   const labels = data.labels || [];
-  const uncached = labels.map((_, index) => Math.max(0, (data.input[index] || 0) - (data.cache[index] || 0)));
+  const tokensConfig = useMemo<ChartConfigFactory>(() => {
+    const uncached = labels.map((_, index) => Math.max(0, (data.input[index] || 0) - (data.cache[index] || 0)));
+    return () => ({
+      type: "bar",
+      data: { labels, datasets: [
+        { label: "uncached input", data: uncached, backgroundColor: "#7dd3fc", stack: "input", borderRadius: 3, maxBarThickness: 28 },
+        { label: "cached input", data: data.cache, backgroundColor: "#fcd34d", stack: "input", borderRadius: 3, maxBarThickness: 28 },
+        { label: "output", data: data.output, backgroundColor: "#6ee7b7", stack: "output", borderRadius: 3, maxBarThickness: 28 },
+      ] },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend, tooltip }, scales: scales(true) },
+    });
+  }, [data]);
+  const callsConfig = useMemo<ChartConfigFactory>(() => () => ({
+    type: "line",
+    data: { labels, datasets: [line("calls", data.calls, "#818cf8", "rgb(129 140 248 / 0.12)")] },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend, tooltip }, scales: scales() },
+  }), [data]);
+  const latencyConfig = useMemo<ChartConfigFactory>(() => () => ({
+    type: "line",
+    data: { labels, datasets: [line("avg streaming first token latency (ms)", gaps(data.first_token), "#f0abfc", "rgb(240 171 252 / 0.12)")] },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend, tooltip }, scales: scales() },
+  }), [data]);
+  const speedConfig = useMemo<ChartConfigFactory>(() => () => ({
+    type: "line",
+    data: { labels, datasets: [line("avg streaming output speed (tok/s)", gaps(data.output_speed), "#fdba74", "rgb(253 186 116 / 0.12)")] },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend, tooltip }, scales: scales() },
+  }), [data]);
   return (
     <div class="mb-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
       <ChartPanel
@@ -79,26 +107,14 @@ export function UsageCharts({ data }: { data: UsageChart }) {
         icon="icon-[lucide--chart-column]"
         emptyText="No token data in this range"
         hasData={labels.length > 0 && (any(data.input) || any(data.output))}
-        config={() => ({
-          type: "bar",
-          data: { labels, datasets: [
-            { label: "uncached input", data: uncached, backgroundColor: "#7dd3fc", stack: "input", borderRadius: 3, maxBarThickness: 28 },
-            { label: "cached input", data: data.cache, backgroundColor: "#fcd34d", stack: "input", borderRadius: 3, maxBarThickness: 28 },
-            { label: "output", data: data.output, backgroundColor: "#6ee7b7", stack: "output", borderRadius: 3, maxBarThickness: 28 },
-          ] },
-          options: { responsive: true, maintainAspectRatio: false, plugins: { legend, tooltip }, scales: scales(true) },
-        })}
+        config={tokensConfig}
       />
       <ChartPanel
         title="Calls by period"
         icon="icon-[lucide--chart-line]"
         emptyText="No calls in this range"
         hasData={labels.length > 0 && any(data.calls)}
-        config={() => ({
-          type: "line",
-          data: { labels, datasets: [line("calls", data.calls, "#818cf8", "rgb(129 140 248 / 0.12)")] },
-          options: { responsive: true, maintainAspectRatio: false, plugins: { legend, tooltip }, scales: scales() },
-        })}
+        config={callsConfig}
       />
       <ChartPanel
         title="Streaming first token latency by period"
@@ -106,11 +122,7 @@ export function UsageCharts({ data }: { data: UsageChart }) {
         icon="icon-[lucide--timer]"
         emptyText="No latency data in this range"
         hasData={labels.length > 0 && any(data.first_token)}
-        config={() => ({
-          type: "line",
-          data: { labels, datasets: [line("avg streaming first token latency (ms)", gaps(data.first_token), "#f0abfc", "rgb(240 171 252 / 0.12)")] },
-          options: { responsive: true, maintainAspectRatio: false, plugins: { legend, tooltip }, scales: scales() },
-        })}
+        config={latencyConfig}
       />
       <ChartPanel
         title="Streaming output speed by period"
@@ -118,11 +130,7 @@ export function UsageCharts({ data }: { data: UsageChart }) {
         icon="icon-[lucide--gauge]"
         emptyText="No speed data in this range"
         hasData={labels.length > 0 && any(data.output_speed)}
-        config={() => ({
-          type: "line",
-          data: { labels, datasets: [line("avg streaming output speed (tok/s)", gaps(data.output_speed), "#fdba74", "rgb(253 186 116 / 0.12)")] },
-          options: { responsive: true, maintainAspectRatio: false, plugins: { legend, tooltip }, scales: scales() },
-        })}
+        config={speedConfig}
       />
     </div>
   );

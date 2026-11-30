@@ -49,7 +49,7 @@ type adminCallsData struct {
 	Rows       []callListRow `json:"rows"`
 	Total      int64         `json:"total"`
 	Page       int           `json:"page"`
-	TotalPages int           `json:"total_pages"`
+	TotalPages int64         `json:"total_pages"`
 	Pages      []pagerItem   `json:"pages"`
 	Prev       string        `json:"prev"`
 	Next       string        `json:"next"`

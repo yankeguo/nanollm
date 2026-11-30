@@ -259,12 +259,19 @@ func startTestMinIO(t *testing.T, ctx context.Context) (endpoint string, client 
 		})
 		runCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 		defer cancel()
-		cmd := exec.CommandContext(runCtx, docker, "run", "--rm", "-d",
+		args := []string{"run", "--rm", "-d",
 			"--name", name, "-p", "127.0.0.1::9000",
-			"-e", "MINIO_ROOT_USER="+testMinIORootUser,
-			"-e", "MINIO_ROOT_PASSWORD="+testMinIORootPassword,
+			"-e", "MINIO_ROOT_USER=" + testMinIORootUser,
+			"-e", "MINIO_ROOT_PASSWORD=" + testMinIORootPassword,
 			"-e", "MINIO_DOMAIN=localhost",
-			image, "server", "/data")
+			image,
+		}
+		if !strings.Contains(strings.ToLower(image), "bitnami") {
+			args = append(args, "server", "/data")
+		}
+		// Bitnami images provide their own run.sh CMD and data directory. The
+		// official MinIO image instead accepts the explicit server arguments.
+		cmd := exec.CommandContext(runCtx, docker, args...)
 		output, err := cmd.CombinedOutput()
 		require.NoError(t, err, strings.TrimSpace(string(output)))
 		portOutput, err := exec.Command(docker, "port", name, "9000/tcp").Output()

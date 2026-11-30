@@ -189,6 +189,8 @@ LLM 客户端可使用以下任一方式携带 `api_keys[].value`：
 
 缺失或错误返回 401。客户端认证头不会转发给上游；客户端 `Cookie` 会被移除，上游 `Set-Cookie` 也不会返回给客户端。
 
+管理端会话缺失或过期时，普通 HTML 导航 302 到 `/login`，`Accept: application/json` 请求则返回 **401 JSON**，前端会跳转登录页，不会把登录 HTML 当 JSON 或正文。`POST /logout` 需要有效会话，并拒绝跨站 `Origin` / `Sec-Fetch-Site` 信号。只有已认证管理端响应才把选用的 S3 public origin 加入 CSP 的 `img-src`、`media-src`、`connect-src`；`/login` 和未登录跳转不暴露该 origin。包含分号、逗号、空白、引号或反斜杠的 origin 会被拒绝，不会插值进 CSP。
+
 nanollm 只改写顶层 `model`，并在 OpenAI Chat Completions / Completions 流式请求中按需补充 `stream_options.include_usage`。其他 JSON 字段按原始 JSON 值复制。Responses、Anthropic、Embeddings、Ollama 和 System One 不会被注入该字段。
 
 请求体可带一层 `Content-Encoding: gzip` / `x-gzip` / `zstd`；解码后改写模型，再以未压缩形式转发。编码或解码后的 64 MiB 上限均适用：超限 413，不支持或多层编码 415，压缩数据损坏 400。
@@ -213,7 +215,7 @@ SSE 空闲期间会注入注释 keepalive，并移除该响应的 `Content-Lengt
 | 列 | 含义 |
 |---|---|
 | `id` | `char(26)` ULID 主键 |
-| `created_at` | UTC `datetime`，有索引 |
+| `created_at` | UTC `datetime(3)`（毫秒精度），有索引 |
 | `model` | 客户端模型名，有索引 |
 | `provider` | 配置中的供应商名，有索引 |
 | `provider_model` | 实际发给上游的模型名 |
@@ -250,6 +252,8 @@ Usage 和 Calls 的所有 SQL 查询都只读 `llm_call_index`。Usage outcome �
 4. **回滚只能回滚镜像**，不能视为 schema/数据兼容回滚。旧代码不能读取新 `llm_call_index`，也不能读取 S3 详情，因此新版本产生的数据不会出现在旧管理端。需要用旧镜像检查时，必须保留旧表和备份。
 5. 当前应用没有旧表迁移、历史指标回填或应用侧定期 prune；MySQL 索引和 S3 对象的保留策略由运维分别管理。
 
+对**已存在的 `llm_call_index`**，`created_at datetime(3)` 与整数类型对齐需要 `ALTER TABLE`，修改 Go tag 本身不会回填或改写历史。AutoMigrate 可能在启动时执行这些 ALTER，但不保证零停机：具体取决于 MySQL 版本、表大小和原 schema，可能持有 metadata lock、重建/复制表、占用额外磁盘并阻塞写入。部署前必须备份，在受控维护窗口执行（或先手工执行等价 SQL），再用 `SHOW CREATE TABLE llm_call_index` 核对。既有秒级时间值会保留并显示 `.000` 毫秒；提高精度不会追溯消除旧数据在同一秒内的排序并列。
+
 ### 6.3 对象布局
 
 假设 `s3.prefix: nanollm`，UTC 时间为 2026-11-30 的一次调用布局如下；若 prefix 为空，去掉开头的 `nanollm/`：
@@ -277,13 +281,13 @@ nanollm/files/<sha256>
 - `request.json` / `response.json` 是用于管理端查看的归档 transcript；空 body 不写对应对象。SSE transcript 是带日志侧增量合并的 JSON 字符串；NDJSON transcript 是原样复制的 JSON 字符串，不做增量合并。
 - 调用级 `files/{seq}-{sha}-{name}` 是 **JSON 描述符，不是附件字节**。描述符包含 `sha256`、`mime_type`、`size`、`name`、`key`、`file_key`。
 - **真实附件字节只在内容寻址的 `files/{sha256}` 保存一份**，跨调用按 SHA256 去重；调用级描述符引用它。系统不维护引用计数，也没有应用侧附件 GC。
-- `meta.json` 包含 slim `call` 和 `files` 描述符数组，最后写入，作为调用级 manifest/commit mark。之前任一步失败都可能留下部分对象。
+- `meta.json` 包含 slim `call` 和 `files` 描述符数组，最后写入，作为调用级 manifest/commit mark。之前任一步失败都可能留下部分对象。详情读取始终以该 manifest 为完整性边界，而不是以提示性的 `s3_missing` 标志为准。
 - data URL、Anthropic base64 source、OpenAI audio / `b64_json`、System One 图片资源等可在归档副本中提取为附件，归档 JSON 原位置变为 `<file:{sha256}>`。
 - 大于 16 MiB 的 request/response 归档体跳过附件提取；单个解码后大于 16 MiB 的文件保留在归档 JSON 中。
 
 ### 6.4 流式上传、gzip 与透穿保证
 
-request/response 等 JSON 通过 S3 `PutObject` 流式上传。未压缩 JSON 大小达到 `gzip_threshold` 时，通过流式 pipe 压缩并上传。超过 16 MiB 的响应会从内存日志落入权限为 0600 的临时文件，再**完整流式上传，不截断正文**；SSE/NDJSON 文件通过流式编码保持 JSON 字符串格式。slim 索引同步提交后，对象归档由单 worker、64 个调用容量的有界队列执行；队列满时施加背压，优雅关闭会在在途请求结束后 drain 已接收任务。worker 在归档尝试结束后删除临时文件。大 JSON 的 usage 字段通过增量扫描从文件提取，不把整个响应读回内存。
+request/response 等 JSON 通过 S3 `PutObject` 流式上传。未压缩 JSON 大小达到 `gzip_threshold` 时，通过流式 pipe 压缩并上传。超过 16 MiB 的响应会从内存日志落入专用 `nanollm-spool` 临时目录中权限为 0600 的文件，再**完整流式上传，不截断正文**；启动时会在归档 worker 启动前 best-effort 清扫该目录的崩溃残留，正常清理及清理失败都会记录日志，代理响应不受影响。SSE/NDJSON 文件通过流式编码保持 JSON 字符串格式；SSE 日志合并按固定字节预算 flush，pending 不会增长成完整 transcript。slim 索引同步提交后，对象归档由单 worker、64 个调用容量的有界队列执行；队列满时施加背压，优雅关闭会在在途请求结束后 drain 已接收任务。worker 在归档尝试结束后删除临时文件。大 JSON 的 usage 字段通过增量扫描从文件提取，不把整个响应读回内存。
 
 未知长度、不可 seek 的上传流会先通过临时文件测量，再携带 `Content-Length` 上传，以兼容 MinIO 等拒绝未知长度请求的 provider；该过程不把 body 整体读入内存，请求结束后删除文件。未知长度 JSON 也先测量再判断 gzip 阈值，小流不会被无条件压缩。
 
@@ -293,16 +297,18 @@ request/response 等 JSON 通过 S3 `PutObject` 流式上传。未压缩 JSON �
 - `0` **禁用 gzip**；
 - gzip 对象设置 `Content-Type: application/json` 和正确的 `Content-Encoding: gzip`；
 - 未压缩对象不会声明 gzip；
-- 内容寻址附件按 MIME 原样保存，不走 JSON gzip 逻辑。
+- 内容寻址附件不走 JSON gzip 逻辑。检测/客户端提供的 MIME 会收敛到安全 inline 媒体白名单（指定图片/视频类型、`audio/*`、PDF）；其他所有类型（包括 SVG、HTML、text、未知媒体）统一存为 `application/octet-stream`，并设置 `Content-Disposition: attachment`。
 
 **这些操作只针对归档副本。上游响应字节向 LLM 客户端的 pass-through 不变，归档过程也不会把客户端响应改写成附件 URL。** public/presign URL 仅用于管理端存档展示和下载。
 
 ### 6.5 写入顺序与 S3 故障语义
 
-1. 先提交 slim `llm_call_index`，保证对象存储故障不会抹掉这次上游尝试的可查询记录。
-2. 有界异步归档 worker 再写附件、request/response、描述符，最后写 `meta.json`。
-3. 任一 S3 写入失败会记录操作、对象 key 和脱敏错误类别（不记录 SDK 原始消息或 presign URL），并把该行 `s3_missing` 置为 `true`。
+1. 先尝试写入 slim `llm_call_index`，避免对象存储故障抹掉这次上游尝试的可查询记录。INSERT 是**同步 best-effort**：MySQL 失败会记录日志，该尝试不进入 S3 归档队列，代理响应不受影响；没有重试队列，也不会在数据库故障期制造无界内存重试。
+2. INSERT 成功后，有界异步归档 worker 再写附件、request/response、描述符，最后写 `meta.json`。
+3. 任一 S3 写入失败会记录操作、对象 key 和脱敏错误类别（不记录 SDK 原始消息或 presign URL），并尝试把该行 `s3_missing` 置为 `true`。
 4. S3 失败**不修改上游 `error`，不修改 `http_status`，不改变 outcome，不改变 LLM 客户端响应**。应用不会在事后自动补档失败对象。
+
+`s3_missing` 是运维提示，不是事务性的完整性保证。索引写入后、归档或标志 UPDATE 前发生 kill，或 `s3_missing` UPDATE 失败，都可能留下“标志为 false 但没有已提交 manifest”的行；反过来，对象写入成功但响应丢失，也可能让完整归档仍被标为 true。因此管理端读取以 `meta.json` 为 commit mark，manifest 缺失返回 404，而不是信任该标志。
 
 #### 完全未配置 S3：可用降级
 
@@ -323,7 +329,7 @@ request/response 等 JSON 通过 S3 `PutObject` 流式上传。未压缩 JSON �
 - 打开 `/calls/{id}` 时，服务端只读取小型 `meta.json` manifest。管理端 HTML 中的初始 JSON 和 `Accept: application/json` 响应都只包含 slim 元数据、附件描述符以及 request/response/附件 URL，**不包含 request/response 正文**。
 - manifest 不存在，或该记录没有可用详情存储时，返回 **404 `s3_missing`**；其他元数据读取或 URL 签名失败返回 **502 `object storage unavailable`**。
 - 默认 `s3.detail_proxy=false`：`request_url`、`response_url` 是 public/presign 对象存储 URL。浏览器分别获取 request 和 response，各自维护独立 loading/error 状态，跨域 fetch 使用 `credentials: "omit"`，不会携带管理端 Cookie；gzip 由浏览器按标准 HTTP 行为透明解压。
-- 某个正文直连 GET 返回 **403** 时，该正文会独立使用 `Accept: application/json` 重新请求 `/calls/{id}`，取得刷新后的元数据和 URL，并且**仅重试一次**。持续的对象存储错误或 CORS 失败只显示在对应正文面板。
+- 某个正文直连 GET 返回 **403** 时，该正文会使用 `Accept: application/json` 重新请求 `/calls/{id}`，取得刷新后的元数据和 URL，并且**仅重试一次**；request/response 并发刷新共享同一个 in-flight 元数据请求，组件卸载会 abort 正文 fetch。持续的对象存储错误或 CORS 失败只显示在对应正文面板。
 - 附件不会被 JavaScript fetch 进内存：图片、视频、音频分别通过 `<img>`、`<video>`、`<audio>` 直链加载，其他文件使用 `<a download>` 下载直链。
 - `/files/{sha}` 是**登录后的 302 redirect**，跳转到同一类对象存储 URL；nanollm 不代理附件字节。浏览器最终能否读取还取决于对象存在性、URL 有效期和 bucket 策略。
 
@@ -519,7 +525,7 @@ AWS 两个 endpoint 均为空时，public fallback 是 `https://s3.<region>.amaz
 - 设置 `public_base_url` 且 `public_read=true` 时，返回不签名直链，适用于公开 CDN/自定义域名。CDN 必须把 `<base>/<objectKey>` 映射到相同 bucket key；CDN 使用 authenticated origin access 时，bucket 本身无需公开。
 - 未设置 base 且 `public_read=true` 时，public endpoint 直链要求 bucket/object 允许匿名公开读。此开关本身不会修改云厂商 ACL 或 CDN 配置。
 - `public_base_url` 可包含路径，但必须是完整 HTTP(S) URL，不能内嵌凭据，也不能带 query/fragment。若 S3 path-style 部署需要 bucket 路径，应由 base 自身路径或网关路由表达，应用绝不会自动追加 bucket。
-- 管理端 CSP 的 `img-src`、`media-src`、`connect-src` 会加入实际选用的 public origin，但网络可达性、CORS、TLS 证书、CDN/bucket 策略和 URL 有效期仍由运维保证。
+- 只有已认证管理端响应的 CSP `img-src`、`media-src`、`connect-src` 才加入实际选用且通过字符校验的 public origin；登录页和未登录响应不包含它。网络可达性、CORS、TLS 证书、CDN/bucket 策略和 URL 有效期仍由运维保证。
 
 ### 8.7 正文直连所需的浏览器 CORS
 
@@ -695,7 +701,7 @@ mc ilm rule add myminio/nanollm --prefix "nanollm/files/" --expire-days 30
 | `GET /calls/{id}/request` | Cookie | 可选 `s3.detail_proxy` 根路径流式 request 正文；代理关闭时为 404 |
 | `GET /calls/{id}/response` | Cookie | 可选 `s3.detail_proxy` 根路径流式 response 正文；代理关闭时为 404 |
 | `GET /files/{sha}` | Cookie | 302 到 public/presign 附件 URL |
-| `GET /static/` | 无 | 自托管、内容哈希的静态资源，不含 secret |
+| `GET /static/` | 无 | 自托管、内容哈希的静态资源，不含 secret；仅哈希文件使用 immutable 缓存，目录与缺失回退资源 404 且不缓存为 immutable |
 
 Go template 只执行 `web/view/app.html`，输出 HTML 骨架、`#app` 挂载点和 inert `<script type="application/json" id="nanollm-data">` 初始 `PageData`。`login`、`calls`、`usage`、`detail` 四个 Preact entry 分别 hydrate 对应页面；页面和复用视图位于 `web/src/pages/`、`web/src/components/`。普通导航得到 HTML，带 `Accept: application/json` 的请求得到同一份页面 JSON。
 

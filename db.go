@@ -29,8 +29,6 @@ import (
 const maxInlineDetailBytes = 1<<24 - 1
 const maxErrorLen = 1024
 
-var ErrS3DetailDisabled = errors.New("s3 detail storage is not configured")
-
 type CallLogger interface {
 	Record(CallRecord)
 }
@@ -61,7 +59,7 @@ type CallRecord struct {
 // bytes live only in S3; this table intentionally contains no blob columns.
 type LLMCallIndex struct {
 	ID             string    `json:"id" gorm:"column:id;type:char(26);primaryKey"`
-	CreatedAt      time.Time `json:"created_at" gorm:"column:created_at;type:datetime;not null;index;index:idx_llm_call_index_created_model,priority:1;index:idx_llm_call_index_created_provider,priority:1;index:idx_llm_call_index_created_api_key,priority:1"`
+	CreatedAt      time.Time `json:"created_at" gorm:"column:created_at;type:datetime(3);not null;index;index:idx_llm_call_index_created_model,priority:1;index:idx_llm_call_index_created_provider,priority:1;index:idx_llm_call_index_created_api_key,priority:1"`
 	Model          string    `json:"model" gorm:"column:model;type:varchar(255);not null;index;index:idx_llm_call_index_created_model,priority:2"`
 	Provider       string    `json:"provider" gorm:"column:provider;type:varchar(255);not null;index;index:idx_llm_call_index_created_provider,priority:2"`
 	ProviderModel  string    `json:"provider_model" gorm:"column:provider_model;type:varchar(255);not null"`
@@ -263,11 +261,7 @@ func (l *asyncCallLogger) Close() {
 }
 
 func removeArchivedResponseFile(path string) {
-	if path != "" {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("WARN: response spool remove failed: %v", err)
-		}
-	}
+	removeSpoolFile(path)
 }
 
 func (l *gormCallLogger) Record(rec CallRecord) {

@@ -146,7 +146,14 @@ func openCallLoggerTestDB(t *testing.T) *gorm.DB {
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
-	require.NoError(t, db.AutoMigrate(&LLMCallIndex{}))
+	// go-sqlite3 only scans a bare DATETIME declaration into time.Time. Keep
+	// production's MySQL datetime(3) tag, but use a SQLite-compatible shadow
+	// field when constructing this disposable test table.
+	type sqliteCallIndex struct {
+		LLMCallIndex
+		CreatedAt time.Time `json:"created_at" gorm:"column:created_at;type:datetime;not null;index;index:idx_llm_call_index_created_model,priority:1;index:idx_llm_call_index_created_provider,priority:1;index:idx_llm_call_index_created_api_key,priority:1"`
+	}
+	require.NoError(t, db.AutoMigrate(&sqliteCallIndex{}))
 	return db
 }
 

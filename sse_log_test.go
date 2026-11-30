@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -345,6 +346,52 @@ func TestCompactSSEChunkedWrites(t *testing.T) {
 	events := splitSSEEvents(buf.Bytes())
 	require.Len(t, events, 1)
 	require.Equal(t, []string{"Hello"}, openaiDeltaStrings(t, events[0], "content"))
+}
+
+func TestCompactSSEMergeBudgetFlushesBoundedRuns(t *testing.T) {
+	const deltaCount = 24
+	piece := strings.Repeat("x", 24)
+	var out bytes.Buffer
+	w := newSSELogWriter(&out)
+	w.mergeBudget = 192
+	totalBytes := 0
+	for range deltaCount {
+		event := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"" + piece + "\"}}]}\n\n")
+		totalBytes += len(event)
+		n, err := w.Write(event)
+		require.NoError(t, err)
+		require.Equal(t, len(event), n)
+		require.NotNil(t, w.pending)
+		require.LessOrEqual(t, w.pending.rawBytes, w.mergeBudget)
+	}
+	require.Positive(t, out.Len(), "a bounded run must flush before the final Flush")
+	require.Less(t, w.pending.rawBytes, totalBytes, "pending must not retain the full transcript")
+	w.Flush()
+
+	events := splitSSEEvents(out.Bytes())
+	require.Greater(t, len(events), 1)
+	var reconstructed strings.Builder
+	for _, event := range events {
+		parts := openaiDeltaStrings(t, event, "content")
+		require.Len(t, parts, 1)
+		reconstructed.WriteString(parts[0])
+	}
+	require.Equal(t, strings.Repeat(piece, deltaCount), reconstructed.String(),
+		"budget flushes split events without changing the logical JSON text")
+}
+
+func TestCompactSSEMergeBudgetPassesThroughOversizedEvent(t *testing.T) {
+	piece := strings.Repeat("x", 512)
+	in := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"" + piece + "\"}}]}\n\n")
+	var out bytes.Buffer
+	w := newSSELogWriter(&out)
+	w.mergeBudget = 128
+	_, err := w.Write(in)
+	require.NoError(t, err)
+	require.Nil(t, w.pending)
+	require.Equal(t, in, out.Bytes(), "one oversized event remains byte-for-byte intact")
+	w.Flush()
+	require.Equal(t, in, out.Bytes())
 }
 
 func TestCompactSSEEmpty(t *testing.T) {
