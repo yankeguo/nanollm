@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -173,16 +174,35 @@ func queryDistinct(db *gorm.DB, f adminFilter, col string) ([]string, error) {
 	return names, err
 }
 
-func listCalls(db *gorm.DB, f adminFilter, offset, limit int) ([]callListRow, int64, error) {
+// listCalls fetches one keyset page plus a single lookahead row. ULIDs are the
+// primary key and sort lexicographically in creation order. Reverse navigation
+// reads the nearest newer rows in ascending order, then restores descending
+// display order; this avoids both COUNT and OFFSET in either direction.
+func listCalls(db *gorm.DB, f adminFilter, before, after string, limit int) (rows []callListRow, hasNewer, hasOlder bool, err error) {
 	q := applyAdminFilter(db.Model(&LLMCallIndex{}), f, "")
-	var total int64
-	if err := q.Count(&total).Error; err != nil {
-		return nil, 0, err
+	switch {
+	case before != "":
+		q = q.Where("id < ?", before).Order("id DESC")
+	case after != "":
+		q = q.Where("id > ?", after).Order("id ASC")
+	default:
+		q = q.Order("id DESC")
 	}
-	var rows []callListRow
-	err := q.Select("id, created_at, model, provider, api_key_name, input_tokens, output_tokens, cache_tokens, response_mode, ttfb_ms, first_token_ms, output_speed, http_status, error, s3_missing, (s3_prefix != '') AS has_detail").
-		Order("id DESC").Offset(offset).Limit(limit).Find(&rows).Error
-	return rows, total, err
+	err = q.Select("id, created_at, model, provider, api_key_name, input_tokens, output_tokens, cache_tokens, response_mode, ttfb_ms, first_token_ms, output_speed, http_status, error, s3_missing, (s3_prefix != '') AS has_detail").
+		Limit(limit + 1).Find(&rows).Error
+	if err != nil {
+		return nil, false, false, err
+	}
+	extra := len(rows) > limit
+	if extra {
+		rows = rows[:limit]
+	}
+	if after != "" {
+		slices.Reverse(rows)
+	}
+	hasNewer = before != "" || after != "" && extra
+	hasOlder = after != "" || extra
+	return rows, hasNewer, hasOlder, nil
 }
 
 func bucketSQLFormat(bucket string) string {

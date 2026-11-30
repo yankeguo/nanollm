@@ -69,12 +69,12 @@ func (s *Server) lookupAdminCall(w http.ResponseWriter, r *http.Request) (LLMCal
 	var call LLMCallIndex
 	id := r.PathValue("id")
 	if _, err := ulid.ParseStrict(id); err != nil {
-		http.NotFound(w, r)
+		writeAdminError(w, r, http.StatusNotFound, "unknown_call")
 		return call, false
 	}
 	if err := s.DB.Where("id = ?", id).First(&call).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			http.NotFound(w, r)
+			writeAdminError(w, r, http.StatusNotFound, "unknown_call")
 			return call, false
 		}
 		log.Println("admin call lookup:", err)
@@ -99,10 +99,12 @@ func (s *Server) loadAdminCallDetail(w http.ResponseWriter, r *http.Request) (ad
 	var meta callMeta
 	rawMeta, err := readStoreObject(r, s.Store, call.S3Prefix+"/meta.json", maxAdminMetaBytes)
 	if err == nil {
-		err = json.Unmarshal(rawMeta, &meta)
+		if json.Unmarshal(rawMeta, &meta) != nil {
+			err = errAdminInvalidMetadata
+		}
 	}
 	if err != nil {
-		writeAdminStoreError(w, call.S3Prefix+"/meta.json", err)
+		writeAdminStoreError(w, r, call.S3Prefix+"/meta.json", err)
 		return detail, false
 	}
 	detail = adminDetailData{
@@ -131,14 +133,14 @@ func (s *Server) loadAdminCallDetail(w http.ResponseWriter, r *http.Request) (ad
 		if call.RequestBytes > 0 {
 			detail.RequestURL, err = s.Store.DetailURL(r.Context(), call.S3Prefix+"/request.json")
 			if err != nil {
-				writeAdminStoreError(w, call.S3Prefix+"/request.json", err)
+				writeAdminStoreError(w, r, call.S3Prefix+"/request.json", err)
 				return detail, false
 			}
 		}
 		if call.ResponseBytes > 0 {
 			detail.ResponseURL, err = s.Store.DetailURL(r.Context(), call.S3Prefix+"/response.json")
 			if err != nil {
-				writeAdminStoreError(w, call.S3Prefix+"/response.json", err)
+				writeAdminStoreError(w, r, call.S3Prefix+"/response.json", err)
 				return detail, false
 			}
 		}
@@ -146,7 +148,7 @@ func (s *Server) loadAdminCallDetail(w http.ResponseWriter, r *http.Request) (ad
 	for _, file := range meta.Files {
 		url, err := s.Store.FileURL(r.Context(), file.SHA256)
 		if err != nil {
-			writeAdminStoreError(w, file.FileKey, err)
+			writeAdminStoreError(w, r, file.FileKey, err)
 			return detail, false
 		}
 		detail.Files = append(detail.Files, adminCallFile{
@@ -176,13 +178,19 @@ func (s *Server) handleAdminDetailProxy(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	key := call.S3Prefix + "/" + kind + ".json"
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method == http.MethodHead {
+		// GET implicitly routes HEAD here. Authentication and index validation
+		// above still apply, but metadata discovery must not fetch/decompress.
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	body, err := s.Store.Get(r.Context(), key)
 	if err != nil {
-		writeAdminStoreError(w, key, err)
+		writeAdminStoreError(w, r, key, err)
 		return
 	}
 	defer body.Close()
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if _, err := io.Copy(w, body); err != nil {
 		log.Println("admin detail proxy copy failed:", key)
 	}

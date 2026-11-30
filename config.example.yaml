@@ -25,8 +25,9 @@ mysql:
 #   detail_proxy: false
 #   # SigV4 expiry: minimum 1s, maximum 168h (7 days), inclusive.
 #   presign_ttl: 168h
-#   # request/response/meta JSON at or above this byte count is gzip-compressed;
-#   # 0 disables compression. Objects larger than 1 MiB use streaming uploads.
+#   # All JSON uploads already stream. This threshold only selects a streaming
+#   # gzip pipe for request/response/meta JSON at or above this uncompressed
+#   # byte count; it does not control streaming uploads. 0 disables gzip.
 #   gzip_threshold: 1048576
 #   prefix: nanollm
 admin:

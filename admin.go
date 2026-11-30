@@ -6,14 +6,17 @@ import (
 	"log"
 	"math"
 	"net/http"
-	"strconv"
+	"strings"
 	"time"
+
+	"github.com/oklog/ulid/v2"
 )
 
 const adminPageSize = 50
-const maxAdminPage = 1_000_000
 
 // adminLoginFailDelay slows failed password attempts to damp online brute force.
+// A single global slot per Server bounds delayed unauthenticated failures to one
+// goroutine; no client IP or forwarded header is trusted for this accounting.
 const adminLoginFailDelay = time.Second
 
 type usageTotals struct {
@@ -43,17 +46,6 @@ func (s *Server) requireDB(w http.ResponseWriter) bool {
 	return false
 }
 
-func clampAdminPage(raw string) int {
-	page, _ := strconv.Atoi(raw)
-	if page < 1 {
-		return 1
-	}
-	if page > maxAdminPage {
-		return maxAdminPage
-	}
-	return page
-}
-
 func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	page := newAdminPageData("login", "nanollm admin — sign in", "", adminFilter{})
 	switch r.Method {
@@ -69,9 +61,15 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !s.checkAdminLogin(r.Form.Get("username"), r.Form.Get("password")) {
-			time.Sleep(adminLoginFailDelay)
-			page.LoginError = "invalid username or password"
-			s.renderAdminStatus(w, r, page, http.StatusUnauthorized)
+			select {
+			case s.adminLoginFailureSlot <- struct{}{}:
+				defer func() { <-s.adminLoginFailureSlot }()
+				time.Sleep(adminLoginFailDelay)
+				page.LoginError = "invalid username or password"
+				s.renderAdminStatus(w, r, page, http.StatusUnauthorized)
+			default:
+				http.Error(w, "too many failed login attempts", http.StatusTooManyRequests)
+			}
 			return
 		}
 		s.setAdminCookie(w, r)
@@ -154,10 +152,25 @@ func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	if q.Has("page") || q.Has("offset") {
+		writeAdminError(w, r, http.StatusBadRequest, "numeric pagination is not supported; use before/after cursors")
+		return
+	}
+	before, after := strings.TrimSpace(q.Get("before")), strings.TrimSpace(q.Get("after"))
+	if before != "" && after != "" {
+		writeAdminError(w, r, http.StatusBadRequest, "before and after cursors are mutually exclusive")
+		return
+	}
+	for _, cursor := range []string{before, after} {
+		if cursor != "" {
+			if _, err := ulid.ParseStrict(cursor); err != nil {
+				writeAdminError(w, r, http.StatusBadRequest, "invalid ULID cursor")
+				return
+			}
+		}
+	}
 	f := parseAdminFilter(q, time.Now().UTC(), "calls")
-	page := clampAdminPage(q.Get("page"))
-	offset := (page - 1) * adminPageSize
-	rows, total, err := listCalls(s.DB, f, offset, adminPageSize)
+	rows, hasNewer, hasOlder, err := listCalls(s.DB, f, before, after, adminPageSize)
 	if err != nil {
 		log.Println("admin calls:", err)
 		http.Error(w, "query failed", http.StatusInternalServerError)
@@ -170,19 +183,26 @@ func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var prev, next string
-	if page > 1 {
-		prev = pagerURL(f, int64(page-1))
-	}
-	if int64(offset+len(rows)) < total {
-		next = pagerURL(f, int64(page+1))
-	}
-	totalPages := (total + adminPageSize - 1) / adminPageSize
-	if totalPages < 1 {
-		totalPages = 1
+	if len(rows) > 0 {
+		if hasNewer {
+			prev = callsCursorURL(f, "", rows[0].ID)
+		}
+		if hasOlder {
+			next = callsCursorURL(f, rows[len(rows)-1].ID, "")
+		}
+	} else if before != "" && hasNewer {
+		// A stale cursor can outlive its rows. Still provide a route back to the
+		// nearest newer page without falling back to an unbounded page number.
+		prev = callsCursorURL(f, "", before)
+	} else if after != "" && hasOlder {
+		next = callsCursorURL(f, after, "")
 	}
 	lv := f.values("calls")
-	if page > 1 {
-		lv.Set("page", strconv.Itoa(page))
+	if before != "" {
+		lv.Set("before", before)
+	}
+	if after != "" {
+		lv.Set("after", after)
 	}
 	detailQuery := lv.Encode()
 	if rows == nil {
@@ -197,10 +217,7 @@ func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
 	filter := makeAdminFilterData(f, "calls", opts)
 	data := newAdminPageData("calls", "nanollm admin — calls", "calls", f)
 	data.Filter = &filter
-	data.Calls = &adminCallsData{
-		Rows: rows, Total: total, Page: page, TotalPages: totalPages,
-		Pages: pagerItems(f, page, totalPages), Prev: prev, Next: next,
-	}
+	data.Calls = &adminCallsData{Rows: rows, Prev: prev, Next: next}
 	s.renderAdmin(w, r, data)
 }
 
@@ -212,9 +229,9 @@ func (s *Server) handleAdminCall(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	f := parseAdminFilter(r.URL.Query(), time.Now().UTC(), "calls")
-	page := clampAdminPage(r.URL.Query().Get("page"))
-	detail.BackURL = pagerURL(f, int64(page))
+	q := r.URL.Query()
+	f := parseAdminFilter(q, time.Now().UTC(), "calls")
+	detail.BackURL = callsCursorURL(f, q.Get("before"), q.Get("after"))
 	data := newAdminPageData("detail", "nanollm admin — call "+detail.Call.ID, "calls", f)
 	data.Detail = &detail
 	s.renderAdmin(w, r, data)
@@ -223,6 +240,7 @@ func (s *Server) handleAdminCall(w http.ResponseWriter, r *http.Request) {
 const maxAdminMetaBytes = 4 << 20
 
 var errAdminObjectTooLarge = errors.New("stored object exceeds admin read limit")
+var errAdminInvalidMetadata = errors.New("invalid metadata")
 
 func readStoreObject(r *http.Request, store CallDetailStore, key string, maxBytes int64) ([]byte, error) {
 	body, err := store.Get(r.Context(), key)
@@ -240,19 +258,34 @@ func readStoreObject(r *http.Request, store CallDetailStore, key string, maxByte
 	return raw, nil
 }
 
-func writeAdminStoreError(w http.ResponseWriter, key string, err error) {
+func writeAdminError(w http.ResponseWriter, r *http.Request, status int, message string) {
+	if acceptsAdminJSON(r) {
+		writeJSON(w, status, map[string]string{"error": message})
+		return
+	}
+	http.Error(w, message, status)
+}
+
+func writeAdminStoreError(w http.ResponseWriter, r *http.Request, key string, err error) {
 	if errors.Is(err, ErrS3Missing) {
-		http.Error(w, "s3_missing: "+key, http.StatusNotFound)
+		writeAdminError(w, r, http.StatusNotFound, "s3_missing: "+key)
 		return
 	}
 	if errors.Is(err, errAdminObjectTooLarge) {
-		http.Error(w, "stored object exceeds admin read limit", http.StatusRequestEntityTooLarge)
+		writeAdminError(w, r, http.StatusRequestEntityTooLarge, "stored object exceeds admin read limit")
+		return
+	}
+	if errors.Is(err, errAdminInvalidMetadata) {
+		// The object read succeeded; its contents are not valid metadata. Never
+		// log the JSON error or bytes, which can disclose archived call content.
+		log.Println("admin invalid/corrupt metadata:", key)
+		writeAdminError(w, r, http.StatusInternalServerError, "invalid metadata")
 		return
 	}
 	// SDK errors can contain signed URLs. Log only the key and never the raw
 	// provider error, credentials, or presigned query parameters.
 	log.Println("admin s3 read failed:", key)
-	http.Error(w, "object storage unavailable", http.StatusBadGateway)
+	writeAdminError(w, r, http.StatusBadGateway, "object storage unavailable")
 }
 
 func (s *Server) handleAdminFile(w http.ResponseWriter, r *http.Request) {
@@ -263,7 +296,7 @@ func (s *Server) handleAdminFile(w http.ResponseWriter, r *http.Request) {
 	}
 	url, err := s.Store.FileURL(r.Context(), sha)
 	if err != nil {
-		writeAdminStoreError(w, "files/"+sha, err)
+		writeAdminStoreError(w, r, "files/"+sha, err)
 		return
 	}
 	http.Redirect(w, r, url, http.StatusFound)

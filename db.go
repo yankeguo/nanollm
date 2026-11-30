@@ -183,8 +183,11 @@ type responseFileOwner interface {
 const callArchiveQueueSize = 64
 
 type callArchiveJob struct {
-	call LLMCallIndex
-	rec  CallRecord
+	call  LLMCallIndex
+	rec   CallRecord
+	req   []byte
+	resp  []byte
+	files []extractedFile
 }
 
 type asyncCallLogger struct {
@@ -271,8 +274,9 @@ func (l *gormCallLogger) Record(rec CallRecord) {
 	}
 }
 
-// indexRecord commits the slim row before any object write. Archive extraction
-// and all S3 operations are deliberately left to the returned job.
+// indexRecord extracts inline attachment descriptors and commits their count
+// with the slim row before any object write. The returned job owns the already
+// rewritten request/response blobs, so archiving never repeats extraction.
 func (l *gormCallLogger) indexRecord(rec CallRecord) *callArchiveJob {
 	if l == nil || l.db == nil {
 		return nil
@@ -302,18 +306,14 @@ func (l *gormCallLogger) indexRecord(rec CallRecord) *callArchiveJob {
 		RequestBytes:   int64(len(rec.RequestJSON)),
 		ResponseBytes:  responseSize,
 	}
-	if l.store != nil {
-		call.S3Prefix = callObjectPrefix(now, call.ID)
+	if l.store == nil {
+		if err := l.db.Create(&call).Error; err != nil {
+			log.Println("llm_call_index insert:", err)
+			return nil
+		}
+		return &callArchiveJob{call: call, rec: rec}
 	}
-	if err := l.db.Create(&call).Error; err != nil {
-		log.Println("llm_call_index insert:", err)
-		return nil
-	}
-	return &callArchiveJob{call: call, rec: rec}
-}
-
-func (l *gormCallLogger) archive(job callArchiveJob) {
-	call, rec := &job.call, job.rec
+	call.S3Prefix = callObjectPrefix(now, call.ID)
 	req, resp := rec.RequestJSON, rec.ResponseJSON
 	var reqFiles, respFiles []extractedFile
 	// Extraction still parses a complete JSON value. Very large transcripts are
@@ -326,13 +326,18 @@ func (l *gormCallLogger) archive(job callArchiveJob) {
 	}
 	files := mergeExtracted(reqFiles, respFiles)
 	call.FileCount = len(files)
-	if err := l.db.Model(&LLMCallIndex{}).Where("id = ?", call.ID).UpdateColumn("file_count", len(files)).Error; err != nil {
-		log.Println("llm_call_index file_count update:", err)
+	if err := l.db.Create(&call).Error; err != nil {
+		log.Println("llm_call_index insert:", err)
+		return nil
 	}
+	return &callArchiveJob{call: call, rec: rec, req: req, resp: resp, files: files}
+}
 
+func (l *gormCallLogger) archive(job callArchiveJob) {
+	call, rec := &job.call, job.rec
 	ctx, cancel := context.WithTimeout(context.Background(), defaultS3RequestTimeout)
 	defer cancel()
-	if err := l.storeCall(ctx, call, rec, req, resp, files); err != nil {
+	if err := l.storeCall(ctx, call, rec, job.req, job.resp, job.files); err != nil {
 		op, key, category := s3ArchiveErrorSummary(err)
 		log.Printf("WARN: llm_call_index %s s3 archive failed op=%s key=%q category=%s; marked s3_missing", call.ID, op, key, category)
 		if updateErr := l.db.Model(&LLMCallIndex{}).Where("id = ?", call.ID).UpdateColumn("s3_missing", true).Error; updateErr != nil {

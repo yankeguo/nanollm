@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -12,22 +13,24 @@ import (
 )
 
 type Server struct {
-	Config   *Config
-	Client   *http.Client
-	Logger   CallLogger
-	DB       *gorm.DB
-	Store    CallDetailStore
-	adminKey []byte
-	started  int64
+	Config                *Config
+	Client                *http.Client
+	Logger                CallLogger
+	DB                    *gorm.DB
+	Store                 CallDetailStore
+	adminKey              []byte
+	adminLoginFailureSlot chan struct{}
+	started               int64
 }
 
 func NewServer(cfg *Config, logger CallLogger, db *gorm.DB, stores ...CallDetailStore) *Server {
 	s := &Server{
-		Config:  cfg,
-		Client:  defaultClient,
-		Logger:  logger,
-		DB:      db,
-		started: time.Now().Unix(),
+		Config:                cfg,
+		Client:                defaultClient,
+		Logger:                logger,
+		DB:                    db,
+		adminLoginFailureSlot: make(chan struct{}, 1),
+		started:               time.Now().Unix(),
 	}
 	if len(stores) > 0 {
 		s.Store = stores[0]
@@ -123,6 +126,27 @@ func validCSPOrigin(origin string) bool {
 		parsed.RawQuery == "" && parsed.Fragment == ""
 }
 
+// hstsEligible limits HSTS to HTTPS requests on non-loopback hosts. XFP is
+// meaningful only when a trusted reverse proxy controls it, matching Secure
+// cookie handling. Subdomains are deliberately not opted into HSTS.
+func hstsEligible(r *http.Request) bool {
+	if !cookieSecure(r) {
+		return false
+	}
+	host := r.Host
+	if hostname, _, err := net.SplitHostPort(host); err == nil {
+		host = hostname
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return false
+	}
+	return true
+}
+
 func withSecurityHeaders(next http.Handler, publicOrigin string, authenticated func(*http.Request) bool) http.Handler {
 	if !validCSPOrigin(publicOrigin) {
 		publicOrigin = ""
@@ -132,6 +156,9 @@ func withSecurityHeaders(next http.Handler, publicOrigin string, authenticated f
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
+		if hstsEligible(r) {
+			h.Set("Strict-Transport-Security", "max-age=31536000")
+		}
 		if isAdminPage(r.URL.Path) {
 			mediaSources := "'self'"
 			imageSources := "'self' data:"

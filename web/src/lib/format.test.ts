@@ -2,7 +2,7 @@ import "../test/dom";
 import { afterEach, describe, expect, test } from "bun:test";
 import { render } from "preact";
 import { TokenBar } from "../components/TokenBar";
-import { callErrorClass, formatMs, formatNum, formatSpeed, statusClass } from "./format";
+import { callErrorClass, formatMs, formatNum, formatSpeed, LocalTime, statusClass } from "./format";
 
 describe("formatNum", () => {
   const cases = [
@@ -79,6 +79,35 @@ describe("callErrorClass", () => {
   for (const { name, status, error, want } of cases) {
     test(name, () => expect(callErrorClass(status, error)).toBe(want));
   }
+});
+
+describe("LocalTime", () => {
+  test("midnight stays at 00 on ICU implementations that map hour12 false to h24", () => {
+    const OriginalDateTimeFormat = Intl.DateTimeFormat;
+    class LegacyMidnightDateTimeFormat extends OriginalDateTimeFormat {
+      constructor(locales?: Intl.LocalesArgument, options?: Intl.DateTimeFormatOptions) {
+        if (options?.hour12 === false && options.hourCycle === undefined) {
+          const { hour12: _hour12, ...rest } = options;
+          super(locales, { ...rest, hourCycle: "h24" });
+        } else {
+          super(locales, options);
+        }
+      }
+    }
+    Intl.DateTimeFormat = LegacyMidnightDateTimeFormat as unknown as typeof Intl.DateTimeFormat;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    try {
+      const localMidnight = new Date(2026, 0, 1, 0, 0, 0);
+      render(LocalTime({ value: localMidnight.toISOString() }), container);
+      expect(container.textContent).toContain("00:00:00");
+      expect(container.textContent).not.toContain("24:00:00");
+    } finally {
+      Intl.DateTimeFormat = OriginalDateTimeFormat;
+      render(null, container);
+      container.remove();
+    }
+  });
 });
 
 describe("TokenBar", () => {

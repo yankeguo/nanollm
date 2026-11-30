@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -127,10 +128,7 @@ func (r *jsonStringReadCloser) Close() error {
 }
 
 func joinErrors(a, b error) error {
-	if a != nil {
-		return a
-	}
-	return b
+	return errors.Join(a, b)
 }
 
 type jsonCountingWriter struct {

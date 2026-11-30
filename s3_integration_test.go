@@ -16,30 +16,30 @@ import (
 	"testing"
 	"time"
 
-	miniogo "github.com/minio/minio-go/v7"
-	miniocreds "github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/require"
 )
 
 const (
-	testMinIORootUser     = "nanollm-test-root"
-	testMinIORootPassword = "nanollm-test-only-password"
+	testRustFSRootUser     = "nanollm-test-root"
+	testRustFSRootPassword = "nanollm-test-only-password"
 )
 
-// TestMinIORealEndToEnd is opt-in because it starts a disposable Docker
-// container. Set NANOLLM_TEST_MINIO=1. NANOLLM_TEST_MINIO_IMAGE can select a
-// mirrored image; the container is always forcibly removed by t.Cleanup.
-func TestMinIORealEndToEnd(t *testing.T) {
-	if os.Getenv("NANOLLM_TEST_MINIO") == "" {
-		t.Skip("set NANOLLM_TEST_MINIO=1 to start a disposable MinIO container")
+// TestRustFSRealEndToEnd is opt-in because it starts a disposable Docker
+// container and volume. NANOLLM_TEST_S3_IMAGE can select a RustFS mirror.
+func TestRustFSRealEndToEnd(t *testing.T) {
+	if os.Getenv("NANOLLM_TEST_S3") != "1" {
+		t.Skip("set NANOLLM_TEST_S3=1 to start a disposable RustFS container")
 	}
 	ctx := context.Background()
-	endpoint, minioClient, bucket := startTestMinIO(t, ctx)
+	endpoint, s3Client, bucket := startTestRustFS(t, ctx)
 	cfg := testS3Config(endpoint)
 	cfg.Bucket = bucket
 	cfg.Region = "us-east-1"
-	cfg.AccessKeyID = testMinIORootUser
-	cfg.SecretAccessKey = testMinIORootPassword
+	cfg.AccessKeyID = testRustFSRootUser
+	cfg.SecretAccessKey = testRustFSRootPassword
 	cfg.Prefix = "integration"
 	cfg.GzipThreshold = 128
 	store, err := NewObjectStore(cfg)
@@ -59,7 +59,7 @@ func TestMinIORealEndToEnd(t *testing.T) {
 		png, _, sha := testPNG()
 		require.NoError(t, store.PutFile(ctx, sha, "image/png", bytes.NewReader(png), int64(len(png))))
 		require.NoError(t, store.PutFile(ctx, sha, "image/png", bytes.NewReader(png), int64(len(png))))
-		require.Equal(t, 1, countMinIOObjects(ctx, t, minioClient, bucket, "integration/files/"+sha))
+		require.Equal(t, 1, countRustFSObjects(ctx, t, s3Client, bucket, "integration/files/"+sha))
 		fileURL, err := store.FileURL(ctx, sha)
 		require.NoError(t, err)
 		assertHTTPBody(t, fileURL, http.StatusOK, png)
@@ -67,9 +67,12 @@ func TestMinIORealEndToEnd(t *testing.T) {
 		large := bytes.Repeat([]byte("streamed-large-body"), 8<<20/len("streamed-large-body")+1)
 		reader = io.NopCloser(io.LimitReader(bytes.NewReader(large), int64(len(large))))
 		require.NoError(t, store.Put(ctx, "calls/check/large.json", "application/json", reader, -1))
-		info, err := minioClient.StatObject(ctx, bucket, "integration/calls/check/large.json", miniogo.StatObjectOptions{})
+		info, err := s3Client.HeadObject(ctx, &awss3.HeadObjectInput{
+			Bucket: aws.String(bucket),
+			Key:    aws.String("integration/calls/check/large.json"),
+		})
 		require.NoError(t, err)
-		require.Equal(t, int64(len(large)), info.Size)
+		require.Equal(t, int64(len(large)), aws.ToInt64(info.ContentLength))
 	})
 
 	t.Run("public base URL presign without bucket path", func(t *testing.T) {
@@ -130,9 +133,9 @@ func TestMinIORealEndToEnd(t *testing.T) {
 		require.False(t, call.S3Missing)
 		require.Equal(t, callObjectPrefix(call.CreatedAt, call.ID), call.S3Prefix)
 		for _, suffix := range []string{"/request.json", "/response.json", "/meta.json"} {
-			require.Equal(t, 1, countMinIOObjects(ctx, t, minioClient, bucket, "integration/"+call.S3Prefix+suffix))
+			require.Equal(t, 1, countRustFSObjects(ctx, t, s3Client, bucket, "integration/"+call.S3Prefix+suffix))
 		}
-		require.Equal(t, 1, countMinIOObjects(ctx, t, minioClient, bucket, "integration/files/"+sha))
+		require.Equal(t, 1, countRustFSObjects(ctx, t, s3Client, bucket, "integration/files/"+sha))
 
 		adminReq, err := http.NewRequest(http.MethodGet, proxy.URL+"/calls/"+call.ID, nil)
 		require.NoError(t, err)
@@ -143,7 +146,7 @@ func TestMinIORealEndToEnd(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, adminResp.Body.Close())
 		require.Equal(t, http.StatusOK, adminResp.StatusCode, string(adminBody))
-		t.Logf("real MinIO detail HTML metadata response: %d bytes", len(adminBody))
+		t.Logf("real RustFS detail HTML metadata response: %d bytes", len(adminBody))
 		require.Less(t, len(adminBody), 8<<10)
 		require.NotContains(t, string(adminBody), b64, "admin HTML must not contain response bytes")
 		require.NotContains(t, string(adminBody), `"messages"`, "admin HTML must not contain request bytes")
@@ -218,99 +221,100 @@ func TestProxyRealS3OutageStillSucceeds(t *testing.T) {
 	require.Contains(t, adminRec.Body.String(), "object storage unavailable")
 }
 
-func startTestMinIO(t *testing.T, ctx context.Context) (endpoint string, client *miniogo.Client, bucket string) {
+func startTestRustFS(t *testing.T, ctx context.Context) (endpoint string, client *awss3.Client, bucket string) {
 	t.Helper()
+	docker, err := exec.LookPath("docker")
+	require.NoError(t, err)
+	image := os.Getenv("NANOLLM_TEST_S3_IMAGE")
+	if image == "" {
+		image = "127.0.0.1:5001/superhive/rustfs:1.0.0"
+	}
+	name := fmt.Sprintf("nanollm-rustfs-e2e-%d-%d", os.Getpid(), time.Now().UnixNano())
+	volume := name + "-data"
+	t.Cleanup(func() {
+		_ = exec.Command(docker, "rm", "-f", name).Run()
+		_ = exec.Command(docker, "volume", "rm", volume).Run()
+	})
+	require.NoError(t, exec.Command(docker, "volume", "create", volume).Run())
+	runCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	args := []string{"run", "--rm", "-d",
+		"--name", name,
+		"--mount", "type=volume,source=" + volume + ",destination=/data",
+		"-p", "127.0.0.1::9000",
+		"-e", "RUSTFS_ACCESS_KEY=" + testRustFSRootUser,
+		"-e", "RUSTFS_SECRET_KEY=" + testRustFSRootPassword,
+		"-e", "RUSTFS_ADDRESS=:9000",
+		"-e", "RUSTFS_CONSOLE_ENABLE=false",
+		"-e", "RUSTFS_SERVER_DOMAINS=localhost",
+		"-e", "RUSTFS_OBS_LOGGER_LEVEL=error",
+		image,
+		"/data",
+	}
+	cmd := exec.CommandContext(runCtx, docker, args...)
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, strings.TrimSpace(string(output)))
+	portOutput, err := exec.Command(docker, "port", name, "9000/tcp").Output()
+	require.NoError(t, err)
 	var port string
-	if binary := os.Getenv("NANOLLM_TEST_MINIO_BINARY"); binary != "" {
-		// Registry-less alternative for local verification. The caller supplies
-		// an official binary; the test owns its process and temporary data dir.
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		port = fmt.Sprintf("%d", listener.Addr().(*net.TCPAddr).Port)
-		require.NoError(t, listener.Close())
-		dataDir, err := os.MkdirTemp("", "nanollm-minio-e2e-data-")
-		require.NoError(t, err)
-		cmd := exec.Command(binary, "server", dataDir, "--address", "127.0.0.1:"+port)
-		cmd.Env = append(os.Environ(),
-			"MINIO_ROOT_USER="+testMinIORootUser,
-			"MINIO_ROOT_PASSWORD="+testMinIORootPassword,
-			"MINIO_DOMAIN=localhost",
-		)
-		cmd.Stdout = io.Discard
-		cmd.Stderr = io.Discard
-		t.Cleanup(func() {
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-			}
-			_ = os.RemoveAll(dataDir)
-		})
-		require.NoError(t, cmd.Start())
-	} else {
-		docker, err := exec.LookPath("docker")
-		require.NoError(t, err)
-		image := os.Getenv("NANOLLM_TEST_MINIO_IMAGE")
-		if image == "" {
-			image = "minio/minio:latest"
-		}
-		name := fmt.Sprintf("nanollm-minio-e2e-%d", os.Getpid())
-		t.Cleanup(func() {
-			_ = exec.Command(docker, "rm", "-f", name).Run()
-		})
-		runCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		defer cancel()
-		args := []string{"run", "--rm", "-d",
-			"--name", name, "-p", "127.0.0.1::9000",
-			"-e", "MINIO_ROOT_USER=" + testMinIORootUser,
-			"-e", "MINIO_ROOT_PASSWORD=" + testMinIORootPassword,
-			"-e", "MINIO_DOMAIN=localhost",
-			image,
-		}
-		if !strings.Contains(strings.ToLower(image), "bitnami") {
-			args = append(args, "server", "/data")
-		}
-		// Bitnami images provide their own run.sh CMD and data directory. The
-		// official MinIO image instead accepts the explicit server arguments.
-		cmd := exec.CommandContext(runCtx, docker, args...)
-		output, err := cmd.CombinedOutput()
-		require.NoError(t, err, strings.TrimSpace(string(output)))
-		portOutput, err := exec.Command(docker, "port", name, "9000/tcp").Output()
-		require.NoError(t, err)
-		for _, line := range strings.Split(strings.TrimSpace(string(portOutput)), "\n") {
-			if host, p, err := net.SplitHostPort(strings.TrimSpace(line)); err == nil && host == "127.0.0.1" {
-				port = p
-				break
-			}
+	for _, line := range strings.Split(strings.TrimSpace(string(portOutput)), "\n") {
+		if host, p, err := net.SplitHostPort(strings.TrimSpace(line)); err == nil && host == "127.0.0.1" {
+			port = p
+			break
 		}
 	}
 	require.NotEmpty(t, port)
 	endpoint = "http://127.0.0.1:" + port
-	var err error
-	client, err = miniogo.New("127.0.0.1:"+port, &miniogo.Options{
-		Creds:  miniocreds.NewStaticV4(testMinIORootUser, testMinIORootPassword, ""),
-		Region: "us-east-1",
-	})
-	require.NoError(t, err)
+
+	// RustFS reports readiness only after storage and IAM are available. The
+	// probe is unauthenticated and does not substitute an S3 success response.
+	httpClient := &http.Client{Timeout: 2 * time.Second}
 	deadline := time.Now().Add(time.Minute)
 	for {
-		_, err = client.ListBuckets(ctx)
-		if err == nil || time.Now().After(deadline) {
-			break
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/health/ready", nil)
+		require.NoError(t, reqErr)
+		resp, healthErr := httpClient.Do(req)
+		if healthErr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+			healthErr = fmt.Errorf("RustFS readiness returned HTTP %d", resp.StatusCode)
+		}
+		if time.Now().After(deadline) {
+			require.NoError(t, healthErr, "RustFS did not become ready")
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+	client = awss3.NewFromConfig(aws.Config{
+		Credentials:  credentials.NewStaticCredentialsProvider(testRustFSRootUser, testRustFSRootPassword, ""),
+		Region:       "us-east-1",
+		BaseEndpoint: aws.String(endpoint),
+	}, func(options *awss3.Options) {
+		options.UsePathStyle = true
+	})
 	bucket = fmt.Sprintf("nanollm-e2e-%d", time.Now().UnixNano())
-	require.NoError(t, client.MakeBucket(ctx, bucket, miniogo.MakeBucketOptions{Region: "us-east-1"}))
+	_, err = client.CreateBucket(ctx, &awss3.CreateBucketInput{Bucket: aws.String(bucket)})
+	require.NoError(t, err)
 	return endpoint, client, bucket
 }
 
-func countMinIOObjects(ctx context.Context, t *testing.T, client *miniogo.Client, bucket, prefix string) int {
+func countRustFSObjects(ctx context.Context, t *testing.T, client *awss3.Client, bucket, prefix string) int {
 	t.Helper()
 	count := 0
-	for object := range client.ListObjects(ctx, bucket, miniogo.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
-		require.NoError(t, object.Err)
-		if object.Key == prefix || strings.HasSuffix(prefix, "/") || strings.HasPrefix(object.Key, strings.TrimSuffix(prefix, "/")+"/") {
-			count++
+	paginator := awss3.NewListObjectsV2Paginator(client, &awss3.ListObjectsV2Input{
+		Bucket: aws.String(bucket),
+		Prefix: aws.String(prefix),
+	})
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		require.NoError(t, err)
+		for _, object := range page.Contents {
+			key := aws.ToString(object.Key)
+			if key == prefix || strings.HasSuffix(prefix, "/") || strings.HasPrefix(key, strings.TrimSuffix(prefix, "/")+"/") {
+				count++
+			}
 		}
 	}
 	return count

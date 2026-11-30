@@ -40,7 +40,7 @@ export function LocalTime({ value, seconds = true }: { value: string; seconds?: 
     hour: "2-digit",
     minute: "2-digit",
     second: seconds ? "2-digit" : undefined,
-    hour12: false,
+    hourCycle: "h23",
   }).format(date);
   return (
     <time dateTime={date.toISOString()} title={date.toString()}>

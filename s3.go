@@ -466,8 +466,8 @@ func (o *ObjectStore) presignBaseURL(ctx context.Context, rawURL string) (string
 	return signed, nil
 }
 
-// PutFile stores an attachment at files/<sha>, skipping the upload when the
-// content-addressed object already exists.
+// PutFile stores an attachment at files/<sha>, using a conditional PUT to
+// deduplicate writes when the content-addressed object already exists.
 func (o *ObjectStore) PutFile(ctx context.Context, sha, mime string, body io.Reader, size int64) error {
 	if o == nil {
 		return errors.New("s3: object store is disabled")
@@ -483,16 +483,6 @@ func (o *ObjectStore) PutFile(ctx context.Context, sha, mime string, body io.Rea
 	if err != nil {
 		return err
 	}
-	_, err = o.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(o.bucket),
-		Key:    aws.String(objectKey),
-	})
-	if err == nil {
-		return nil
-	}
-	if !isS3NotFound(err) {
-		return o.wrapError("head", objectKey, err)
-	}
 	contentType, contentDisposition := attachmentObjectHeaders(mime)
 	input := &s3.PutObjectInput{
 		Bucket:        aws.String(o.bucket),
@@ -500,6 +490,7 @@ func (o *ObjectStore) PutFile(ctx context.Context, sha, mime string, body io.Rea
 		Body:          body,
 		ContentType:   aws.String(contentType),
 		ContentLength: aws.Int64(size),
+		IfNoneMatch:   aws.String("*"),
 	}
 	if size < 0 {
 		input.ContentLength = nil
@@ -507,7 +498,13 @@ func (o *ObjectStore) PutFile(ctx context.Context, sha, mime string, body io.Rea
 	if contentDisposition != "" {
 		input.ContentDisposition = aws.String(contentDisposition)
 	}
-	return o.put(ctx, input)
+	err = o.put(ctx, input)
+	if isS3PreconditionFailed(err) {
+		// The SHA256 key already exists, so another writer stored the same
+		// content-addressed object first. No second HEAD or overwrite is needed.
+		return nil
+	}
+	return err
 }
 
 // attachmentObjectHeaders prevents a client-supplied active MIME type from
@@ -588,12 +585,40 @@ func parseS3Endpoint(name, raw string) (*url.URL, error) {
 	if parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, fmt.Errorf("s3: %s must not contain a query or fragment", name)
 	}
+	hostname := parsed.Hostname()
+	for _, r := range hostname {
+		if r > 127 {
+			return nil, fmt.Errorf("s3: %s host must be ASCII; use an IDNA-encoded hostname", name)
+		}
+	}
+	if parsed.RawPath != "" {
+		return nil, fmt.Errorf("s3: %s path must not contain an alternate RawPath encoding", name)
+	}
+	for _, segment := range strings.Split(parsed.Path, "/") {
+		if segment == "." || segment == ".." {
+			return nil, fmt.Errorf("s3: %s path must not contain dot segments", name)
+		}
+	}
+	hostname = strings.ToLower(hostname)
+	port := parsed.Port()
+	if (parsed.Scheme == "http" && port == "80") || (parsed.Scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		parsed.Host = net.JoinHostPort(hostname, port)
+	} else if strings.Contains(hostname, ":") {
+		parsed.Host = "[" + hostname + "]"
+	} else {
+		parsed.Host = hostname
+	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	return parsed, nil
 }
 
 func (o *ObjectStore) publicUsesPathStyle() bool {
-	return o.usePathStyle || net.ParseIP(o.publicEndpoint.Hostname()) != nil || o.publicEndpoint.Hostname() == "localhost"
+	// The SDK also forces path-style for IP-literal endpoints. localhost follows
+	// use_path_style alone so manual public URLs and SDK presigning agree.
+	return o.usePathStyle || net.ParseIP(o.publicEndpoint.Hostname()) != nil
 }
 
 func (o *ObjectStore) publicObjectURL(objectKey string) string {
@@ -645,6 +670,11 @@ func (o *ObjectStore) assertPublicURL(parsed *url.URL) error {
 		return fmt.Errorf("s3: presigned URL scheme %q is not the public endpoint scheme", parsed.Scheme)
 	}
 	return nil
+}
+
+func isS3PreconditionFailed(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed"
 }
 
 func isS3NotFound(err error) bool {

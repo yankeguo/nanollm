@@ -42,13 +42,13 @@ export function instantFromWall(value: string, zone: string): Date | null {
 export function filterURL(filter: FilterData, patch: Partial<FilterData> = {}): string {
   const next = { ...filter, ...patch };
   const params = new URLSearchParams();
-  const defaultRange = filter.action === "/calls" ? "all" : "7d";
+  const defaultRange = filter.action === "/calls" ? "30d" : "7d";
   if (next.range && next.range !== defaultRange) params.set("range", next.range);
   if (next.range === "custom") {
     if (next.from_rfc) params.set("from", next.from_rfc);
     if (next.to_rfc) params.set("to", next.to_rfc);
-    if (next.tz && next.tz !== "UTC") params.set("tz", next.tz);
   }
+  if (next.tz && next.tz !== "UTC") params.set("tz", next.tz);
   for (const [key, value] of [
     ["model", next.model],
     ["provider", next.provider],

@@ -2,7 +2,7 @@ import type { CallMetadata, DetailData, FilterData, PageData } from "../types";
 
 export const testFilter: FilterData = {
   action: "/calls",
-  range: "all",
+  range: "30d",
   range_options: ["all", "24h", "7d", "30d", "90d", "custom"],
   range_param: "",
   model: "",
@@ -69,10 +69,6 @@ export function callsPage(): PageData {
     filter: testFilter,
     calls: {
       rows: [{ ...testCall, has_detail: true, detail_url: `/calls/${testCall.id}` }],
-      total: 1,
-      page: 1,
-      total_pages: 1,
-      pages: [],
       prev: "",
       next: "",
     },

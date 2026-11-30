@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -65,31 +64,60 @@ func TestAdminUsageJSONContract(t *testing.T) {
 	require.Equal(t, int64(3), got.Totals.Calls)
 }
 
-func TestAdminCallsJSONIncludesDetailURLs(t *testing.T) {
+func TestAdminCallsJSONIncludesCursorAwareDetailURLs(t *testing.T) {
 	db := openCallLoggerTestDB(t)
 	for i := range 51 {
 		call := LLMCallIndex{
-			ID: fmt.Sprintf("id-%02d", i), CreatedAt: time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC),
-			Model: "fast", Provider: "primary", APIKeyName: "alice", S3Prefix: "calls/test/" + fmt.Sprint(i),
+			ID: testAdminCallULID(i), CreatedAt: time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC),
+			Model: "fast", Provider: "primary", APIKeyName: "alice", S3Prefix: "calls/test",
 		}
 		require.NoError(t, db.Create(&call).Error)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/calls?model=fast&page=2", nil)
-	req.Header.Set("Accept", "application/json")
+	server := NewServer(adminTestCfg(), nil, db)
+	get := func(target string) adminPageData {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Accept", "application/json")
+		rec := httptest.NewRecorder()
+		server.handleAdminCalls(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var page adminPageData
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+		return page
+	}
+	first := get("/calls?model=fast&range=all")
+	require.Len(t, first.Calls.Rows, adminPageSize)
+	require.NotEmpty(t, first.Calls.Next)
+	second := get(first.Calls.Next)
+	require.Len(t, second.Calls.Rows, 1)
+	require.Equal(t, testAdminCallULID(0), second.Calls.Rows[0].ID)
+	require.Equal(t, "/calls/"+testAdminCallULID(0)+"?before="+testAdminCallULID(1)+"&model=fast&range=all", second.Calls.Rows[0].DetailURL)
+	require.True(t, second.Calls.Rows[0].HasDetail)
+	require.Equal(t, "/calls?after="+testAdminCallULID(0)+"&model=fast&range=all", second.Calls.Prev)
+}
+
+func TestAdminCallsHTMLContainsOnlyKeysetPaginationData(t *testing.T) {
+	db := openCallLoggerTestDB(t)
+	req := httptest.NewRequest(http.MethodGet, "/calls", nil)
 	rec := httptest.NewRecorder()
 	NewServer(adminTestCfg(), nil, db).handleAdminCalls(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var page adminPageData
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
-	require.Equal(t, "calls", page.Page)
+	page := decodeAdminInitialJSON(t, rec.Body.String())
 	require.NotNil(t, page.Calls)
-	require.Equal(t, int64(51), page.Calls.Total)
-	require.Equal(t, 2, page.Calls.Page)
-	require.Equal(t, int64(2), page.Calls.TotalPages)
-	require.Len(t, page.Calls.Rows, 1)
-	require.Equal(t, "/calls/id-00?model=fast&page=2", page.Calls.Rows[0].DetailURL)
-	require.True(t, page.Calls.Rows[0].HasDetail)
-	require.Equal(t, "/calls?model=fast", page.Calls.Prev)
+	require.NotNil(t, page.Calls.Rows)
+	const open = `<script type="application/json" id="nanollm-data">`
+	start := strings.Index(rec.Body.String(), open)
+	require.GreaterOrEqual(t, start, 0)
+	start += len(open)
+	end := strings.Index(rec.Body.String()[start:], "</script>")
+	require.GreaterOrEqual(t, end, 0)
+	var shape struct {
+		Calls map[string]json.RawMessage `json:"calls"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(rec.Body.String()[start:start+end]), &shape))
+	for _, legacy := range []string{"total", "page", "total_pages", "pages"} {
+		require.NotContains(t, shape.Calls, legacy)
+	}
 }
 
 func TestAdminEntryAssetsResolveEmbeddedBuild(t *testing.T) {

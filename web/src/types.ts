@@ -73,19 +73,8 @@ export interface CallRow {
   detail_url: string;
 }
 
-export interface PagerItem {
-  num: number;
-  url: string;
-  active: boolean;
-  gap: boolean;
-}
-
 export interface CallsData {
   rows: CallRow[];
-  total: number;
-  page: number;
-  total_pages: number;
-  pages: PagerItem[];
   prev: string;
   next: string;
 }

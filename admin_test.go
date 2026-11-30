@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -8,7 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 func adminTestCfg() *Config {
@@ -291,8 +297,8 @@ func TestParseAdminFilterCustom(t *testing.T) {
 	q.Set("from", "not-a-time")
 	q.Set("to", to.Format(time.RFC3339))
 	f = parseAdminFilter(q, now, "calls")
-	require.Equal(t, "all", f.Range)
-	require.False(t, f.Bounded)
+	require.Equal(t, "30d", f.Range)
+	require.True(t, f.Bounded)
 
 	q = url.Values{"range": []string{"custom"}, "from": []string{"2026-08-01T00:00"}, "to": []string{"2026-08-02T00:00"}}
 	f = parseAdminFilter(q, now, "usage")
@@ -311,12 +317,13 @@ func TestParseAdminFilterCustom(t *testing.T) {
 	require.Equal(t, time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC), f.From)
 }
 
-func TestParseAdminFilterCallsAll(t *testing.T) {
+func TestParseAdminFilterCallsDefault30Days(t *testing.T) {
 	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
 	f := parseAdminFilter(url.Values{}, now, "calls")
-	require.Equal(t, "all", f.Range)
-	require.False(t, f.Bounded)
-	require.True(t, f.From.IsZero())
+	require.Equal(t, "30d", f.Range)
+	require.True(t, f.Bounded)
+	require.Equal(t, now.Add(-30*24*time.Hour), f.From)
+	require.Equal(t, now, f.To)
 
 	f = parseAdminFilter(url.Values{"range": []string{"7d"}, "api_key": []string{"alice"}}, now, "calls")
 	require.Equal(t, "7d", f.Range)
@@ -387,19 +394,19 @@ func TestAdminFilterCrossLinks(t *testing.T) {
 	require.Contains(t, usage, "range=30d")
 	require.Contains(t, usage, "model=fast")
 	require.NotContains(t, usage, "page=")
-	require.Contains(t, calls, "range=30d")
+	require.NotContains(t, calls, "range=", "the Calls 30-day default stays canonical in URLs")
 	require.Contains(t, calls, "model=fast")
 	require.NotContains(t, calls, "page=")
 	require.NotContains(t, calls, "bucket=")
 
 	fromCalls := parseAdminFilter(url.Values{"model": []string{"fast"}}, now, "calls")
-	require.Equal(t, "all", fromCalls.Range)
+	require.Equal(t, "30d", fromCalls.Range)
 	usageFromCalls := fromCalls.forUsage().path("usage", "/usage")
-	require.Equal(t, "/usage?model=fast", usageFromCalls)
-	require.NotContains(t, usageFromCalls, "range=")
+	require.Equal(t, "/usage?model=fast&range=30d", usageFromCalls)
 
-	require.Equal(t, "/calls?model=fast", pagerURL(fromCalls, 1))
-	require.Equal(t, "/calls?model=fast&page=2", pagerURL(fromCalls, 2))
+	require.Equal(t, "/calls?model=fast", callsCursorURL(fromCalls, "", ""))
+	require.Equal(t, "/calls?before=01J4ZQ7K6N4W8F3R2T5Y8M9P0A&model=fast", callsCursorURL(fromCalls, "01J4ZQ7K6N4W8F3R2T5Y8M9P0A", ""))
+	require.Equal(t, "/calls?after=01J4ZQ7K6N4W8F3R2T5Y8M9P0A&model=fast", callsCursorURL(fromCalls, "", "01J4ZQ7K6N4W8F3R2T5Y8M9P0A"))
 }
 
 func TestOutcomeSQL(t *testing.T) {
@@ -510,42 +517,114 @@ func bucketNames(rows []usageBucket) []string {
 	return out
 }
 
-func TestPagerItems(t *testing.T) {
-	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
-	f := parseAdminFilter(url.Values{"model": []string{"fast"}}, now, "calls")
+func testAdminCallULID(sequence int) string {
+	return ulid.MustNew(ulid.Timestamp(time.UnixMilli(int64(sequence+1))), bytes.NewReader(make([]byte, 10))).String()
+}
 
-	pageNums := func(items []pagerItem) []any {
-		out := make([]any, 0, len(items))
-		for _, it := range items {
-			if it.Gap {
-				out = append(out, "…")
-			} else {
-				out = append(out, int(it.Num))
-			}
+func TestAdminCallsKeysetTraversalHasNoCountOffsetAndDefaultsTo30Days(t *testing.T) {
+	db := openCallLoggerTestDB(t)
+	now := time.Now().UTC()
+	for i := range 123 {
+		require.NoError(t, db.Create(&LLMCallIndex{
+			ID: testAdminCallULID(i), CreatedAt: now.Add(-time.Minute), Model: "fast",
+			Provider: "primary", APIKeyName: "alice", HTTPStatus: 200, S3Prefix: "calls/test",
+		}).Error)
+	}
+	// A row just outside the default window proves the public handler is bounded,
+	// while parseAdminFilter's fixed-clock test pins the exact 30-day duration.
+	require.NoError(t, db.Create(&LLMCallIndex{
+		ID: testAdminCallULID(123), CreatedAt: now.Add(-31 * 24 * time.Hour), Model: "fast",
+		Provider: "primary", APIKeyName: "alice", HTTPStatus: 200, S3Prefix: "calls/old",
+	}).Error)
+
+	var statements bytes.Buffer
+	db = db.Session(&gorm.Session{Logger: gormlogger.New(log.New(&statements, "", 0), gormlogger.Config{LogLevel: gormlogger.Info})})
+	server := NewServer(adminTestCfg(), nil, db)
+	type callsResponse struct {
+		page adminPageData
+		raw  string
+	}
+	get := func(rawURL string) callsResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, rawURL, nil)
+		req.Header.Set("Accept", "application/json")
+		rec := httptest.NewRecorder()
+		server.handleAdminCalls(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var page adminPageData
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+		require.NotNil(t, page.Calls)
+		return callsResponse{page: page, raw: rec.Body.String()}
+	}
+	ids := func(page adminPageData) []string {
+		out := make([]string, len(page.Calls.Rows))
+		for i := range page.Calls.Rows {
+			out[i] = page.Calls.Rows[i].ID
 		}
 		return out
 	}
 
-	require.Equal(t, []any{1}, pageNums(pagerItems(f, 1, 1)))
-	require.Equal(t, []any{1, 2, 3, 4, 5}, pageNums(pagerItems(f, 3, 5)))
-	require.Equal(t, []any{1, 2, 3, "…", 10}, pageNums(pagerItems(f, 1, 10)))
-	require.Equal(t, []any{1, "…", 8, 9, 10}, pageNums(pagerItems(f, 10, 10)))
-	require.Equal(t, []any{1, "…", 3, 4, 5, 6, 7, "…", 10}, pageNums(pagerItems(f, 5, 10)))
+	first := get("/calls?model=fast&outcome=ok")
+	require.Len(t, first.page.Calls.Rows, adminPageSize)
+	require.Empty(t, first.page.Calls.Prev)
+	require.NotEmpty(t, first.page.Calls.Next)
+	var shape struct {
+		Calls map[string]json.RawMessage `json:"calls"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(first.raw), &shape))
+	for _, legacy := range []string{"total", "page", "total_pages", "pages"} {
+		require.NotContains(t, shape.Calls, legacy)
+	}
+	second := get(first.page.Calls.Next)
+	require.Len(t, second.page.Calls.Rows, adminPageSize)
+	require.NotEmpty(t, second.page.Calls.Prev)
+	require.NotEmpty(t, second.page.Calls.Next)
+	require.Contains(t, second.page.Calls.Next, "model=fast")
+	require.Contains(t, second.page.Calls.Next, "outcome=ok")
+	third := get(second.page.Calls.Next)
+	require.Len(t, third.page.Calls.Rows, 23)
+	require.NotEmpty(t, third.page.Calls.Prev)
+	require.Empty(t, third.page.Calls.Next)
 
-	items := pagerItems(f, 2, 3)
-	require.Len(t, items, 3)
-	require.True(t, items[1].Active)
-	require.Equal(t, "/calls?model=fast", items[0].URL)
-	require.Equal(t, "/calls?model=fast&page=3", items[2].URL)
+	var forward []string
+	for _, page := range []adminPageData{first.page, second.page, third.page} {
+		forward = append(forward, ids(page)...)
+	}
+	require.Len(t, forward, 123)
+	require.NotContains(t, forward, testAdminCallULID(123), "the 31-day-old row is outside the default window")
+	seen := make(map[string]bool, len(forward))
+	for i, id := range forward {
+		require.False(t, seen[id], "forward cursor traversal duplicated %s", id)
+		seen[id] = true
+		require.Equal(t, testAdminCallULID(122-i), id)
+	}
+
+	backSecond := get(third.page.Calls.Prev)
+	require.Equal(t, ids(second.page), ids(backSecond.page), "reverse cursor must not skip or repeat a row")
+	backFirst := get(backSecond.page.Calls.Prev)
+	require.Equal(t, ids(first.page), ids(backFirst.page), "reverse cursor must return to the newest page")
+	require.Empty(t, backFirst.page.Calls.Prev)
+
+	sql := strings.ToUpper(statements.String())
+	require.NotContains(t, sql, "COUNT(", "Calls must not run a total-row COUNT")
+	require.NotContains(t, sql, "OFFSET", "cursor navigation must never degrade to deep OFFSET")
+	require.Contains(t, sql, "CREATED_AT >= ")
+	require.Contains(t, sql, "CREATED_AT < ")
+	require.Contains(t, sql, "ID < ")
+	require.Contains(t, sql, "ID > ")
 }
 
-func TestPagerItemsLocalAnd32BitSafe(t *testing.T) {
-	f := adminFilter{}
-	const lastPage = int64(1<<31 + 17)
-	items := pagerItems(f, 1, lastPage)
-	require.LessOrEqual(t, len(items), 8)
-	last := items[len(items)-1]
-	require.Equal(t, lastPage, last.Num)
-	require.Equal(t, "/calls?page=2147483665", last.URL)
-	require.Equal(t, []pagerItem{{Num: 1, URL: "/calls", Active: true}}, pagerItems(f, 1, 0))
+func TestAdminCallsRejectsLegacyNumericAndDeepOffsetPagination(t *testing.T) {
+	db := openCallLoggerTestDB(t)
+	server := NewServer(adminTestCfg(), nil, db)
+	for _, target := range []string{
+		"/calls?page=2", "/calls?page=1000000", "/calls?offset=50000000",
+		"/calls?before=not-a-ulid", "/calls?before=01J4ZQ7K6N4W8F3R2T5Y8M9P0A&after=01J4ZQ7K6N4W8F3R2T5Y8M9P0A",
+	} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Accept", "application/json")
+		rec := httptest.NewRecorder()
+		server.handleAdminCalls(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code, target)
+	}
 }

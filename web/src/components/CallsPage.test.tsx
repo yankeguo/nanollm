@@ -98,14 +98,9 @@ describe("Calls filters", () => {
     expect(reload).toHaveBeenCalledTimes(0);
   });
 
-  test("disabled and current pager links never navigate, even with modified clicks", async () => {
+  test("keyset pager shows the window notice and never offers totals or numeric jumps", async () => {
     const initial = callsPage();
-    initial.calls!.total_pages = 2;
-    initial.calls!.next = "/calls?page=2";
-    initial.calls!.pages = [
-      { num: 1, url: "/calls", active: true, gap: false },
-      { num: 2, url: "/calls?page=2", active: false, gap: false },
-    ];
+    initial.calls!.next = `/calls?before=${initial.calls!.rows[0]!.id}`;
     const fetchMock = mock(async () => jsonResponse(callsPage()));
     const pushStateDescriptor = Object.getOwnPropertyDescriptor(window.history, "pushState");
     const pushState = mock(window.history.pushState.bind(window.history));
@@ -116,52 +111,65 @@ describe("Calls filters", () => {
         await tick();
       });
 
-      const newer = container.querySelector<HTMLAnchorElement>("a[aria-label='Newer']")!;
-      expect(newer.getAttribute("aria-disabled")).toBe("true");
+      const previous = container.querySelector<HTMLAnchorElement>("a[aria-label='Previous page']")!;
+      expect(previous.getAttribute("aria-disabled")).toBe("true");
       const disabledClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ctrlKey: true });
-      newer.dispatchEvent(disabledClick);
+      previous.dispatchEvent(disabledClick);
       expect(disabledClick.defaultPrevented).toBe(true);
-
-      const current = container.querySelector<HTMLAnchorElement>("a[aria-current='page']")!;
-      expect(current.getAttribute("aria-disabled")).toBe("true");
-      const currentClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
-      await act(async () => {
-        current.dispatchEvent(currentClick);
-        await tick();
-        await tick();
-      });
-      expect(currentClick.defaultPrevented).toBe(true);
       expect(fetchMock).toHaveBeenCalledTimes(0);
       expect(pushState).toHaveBeenCalledTimes(0);
+
+      expect(container.querySelector("h2")?.textContent).toBe("Calls");
+      expect(container.textContent).toContain("Only the current filter window is shown");
+      expect(container.textContent).toContain("page by page");
+      expect(container.textContent).not.toContain("Page 1 of");
+      expect(container.querySelectorAll("a[aria-current='page']")).toHaveLength(0);
+      const pagers = container.querySelectorAll("nav[aria-label='Calls pages']");
+      expect(pagers).toHaveLength(2);
+      pagers.forEach((pager) => expect(pager.querySelectorAll("a")).toHaveLength(2));
     } finally {
       if (pushStateDescriptor) Object.defineProperty(window.history, "pushState", pushStateDescriptor);
     }
   });
 
-  test("pager links also update through the client router", async () => {
+  test("cursor links preserve filters and popstate restores the prior cursor", async () => {
     const initial = callsPage();
-    initial.calls!.total_pages = 2;
-    initial.calls!.next = "/calls?page=2";
-    initial.calls!.pages = [
-      { num: 1, url: "/calls", active: true, gap: false },
-      { num: 2, url: "/calls?page=2", active: false, gap: false },
-    ];
+    initial.filter = { ...initial.filter!, model: "fast" };
+    const before = initial.calls!.rows[0]!.id;
+    initial.calls!.next = `/calls?before=${before}&model=fast`;
+    initial.calls!.rows[0]!.detail_url += `?before=${before}&model=fast`;
     const updated = callsPage();
-    updated.calls!.page = 2;
-    const fetchMock = mock(async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse(updated));
+    updated.filter = { ...updated.filter!, model: "fast" };
+    updated.calls!.prev = `/calls?after=${before}&model=fast`;
+    let requests = 0;
+    const fetchMock = mock(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      requests++;
+      return jsonResponse(requests === 1 ? updated : initial);
+    });
     await act(async () => {
       render(<CallsPage initial={initial} fetchImpl={fetchMock as unknown as typeof fetch} />, container);
       await tick();
     });
-    const older = container.querySelector<HTMLAnchorElement>("a[aria-label='Older']");
-    expect(older).not.toBeNull();
+    const next = container.querySelector<HTMLAnchorElement>("a[aria-label='Next page']");
+    expect(next).not.toBeNull();
     await act(async () => {
-      older!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      next!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
       await tick();
       await tick();
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(window.location.search).toBe("?page=2");
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(`/calls?before=${before}&model=fast`);
+    expect(window.location.search).toBe(`?before=${before}&model=fast`);
+    expect(reload).toHaveBeenCalledTimes(0);
+
+    await act(async () => {
+      window.history.pushState({}, "", "/calls?model=fast");
+      window.dispatchEvent(new Event("popstate"));
+      await tick();
+      await tick();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/calls?model=fast");
     expect(reload).toHaveBeenCalledTimes(0);
   });
 });

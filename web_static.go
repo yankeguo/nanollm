@@ -52,9 +52,10 @@ func matchAsset(files []string, name, ext string) string {
 	return ""
 }
 
-// jsAsset resolves a bundle entry name ("admin") to its served path
-// ("/static/admin-1a2b3c4d.js"). When the bundle has not been built it falls
-// back to the unhashed name, which 404s until `bun run build` has run.
+// jsAsset resolves a per-page bundle entry (login, usage, calls, or detail) to
+// its served path (for example "/static/usage-1a2b3c4d.js"). When the bundle
+// has not been built it falls back to the unhashed name, which 404s until
+// `bun run build` has run.
 func jsAsset(name string) string {
 	if match := matchAsset(staticFiles, name, "js"); match != "" {
 		return "/static/" + match

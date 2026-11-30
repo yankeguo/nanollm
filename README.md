@@ -20,7 +20,7 @@ Providers for a model are tried **in order**, but only those whose `protocols` l
 - Failover only on dial/DNS/TLS failure or HTTP 502/503/504
 - Every upstream attempt (including failures) is indexed in slim MySQL `llm_call_index` rows
 - Optional S3-compatible storage for request/response details and content-addressed attachments; without S3, the proxy remains available in index-only mode
-- Preact admin UI at the root (cookie login): `/usage` for charts, `/calls` for indexes and on-demand S3 detail viewing, with direct browser reads of archived bodies by default
+- Preact admin UI at the root (cookie login): `/usage` for charts, `/calls` (default 30 days, keyset Previous/Next) for indexes and on-demand S3 detail viewing, with direct browser reads of archived bodies by default
 
 ## Quick start
 
@@ -206,7 +206,9 @@ LLM API routes except `GET /healthz` require a configured key:
 
 Unknown or missing keys return `401`. OpenAI routes use `{"error":{"type":"invalid_request_error","message":"invalid api key"}}`. Anthropic `POST /api.anthropic.com/v1/messages` uses `{"type":"error","error":{"type":"authentication_error","message":"invalid api key"}}`. The Bailian multimodal embedding route uses the DashScope shape `{"code":"...","message":"..."}`. The System One route uses `{"detail":{"error_type":"authentication_error","message":"invalid api key"}}`; other System One errors are `{"detail":"..."}`.
 
-The admin UI (`/usage`, `/calls`, `/calls/{id}`, `/calls/{id}/request`, `/calls/{id}/response`, `/files/{sha}`) uses `admin.username` / `admin.password` and an HttpOnly cookie (`nanollm_admin`, 12h, SameSite=Lax). `Secure` is set when the request is TLS or `X-Forwarded-Proto: https`. `/login` is unauthenticated; failed logins are delayed by 1s to damp brute force. With a missing/expired session, HTML navigation redirects to `/login`, while `Accept: application/json` receives **401 JSON** so partial navigation never parses the login page as data. `POST /logout` requires a valid session and rejects cross-site `Origin` / `Sec-Fetch-Site` signals. The two body routes exist only for the opt-in detail proxy. Direct attachment/body URLs are object-storage URLs, not API-key-authenticated LLM endpoints, and cross-origin body fetches omit admin cookies. Only authenticated admin responses add the selected S3 public origin to CSP `img-src`, `media-src`, and `connect-src`; `/login` and unauthenticated redirects expose only `'self'`. Origins containing CSP delimiters, whitespace, quotes, commas, semicolons, or backslashes are rejected rather than interpolated into a response header.
+The admin UI (`/usage`, `/calls`, `/calls/{id}`, `/calls/{id}/request`, `/calls/{id}/response`, `/files/{sha}`) uses `admin.username` / `admin.password` and an HttpOnly cookie (`nanollm_admin`, 12h, SameSite=Lax). `Secure` is set when the request is TLS or `X-Forwarded-Proto: https`. `/login` is unauthenticated. Failed logins use one global failure slot per server: the slot holder sleeps 1s before returning 401, while additional failed attempts during that delay immediately receive **429 `too many failed login attempts`**. Successful logins are not limited, at most one failed-login goroutine sleeps, and the limiter does not read `RemoteAddr`, `X-Forwarded-For`, or any other client-IP header; it deliberately does not trust spoofable forwarding headers. With a missing/expired session, HTML navigation redirects to `/login`, while `Accept: application/json` receives **401 JSON** so partial navigation never parses the login page as data. `POST /logout` requires a valid session and rejects cross-site `Origin` / `Sec-Fetch-Site` signals. The two body routes exist only for the opt-in detail proxy. Direct attachment/body URLs are object-storage URLs, not API-key-authenticated LLM endpoints, and cross-origin body fetches omit admin cookies. Only authenticated admin responses add the selected S3 public origin to CSP `img-src`, `media-src`, and `connect-src`; `/login` and unauthenticated redirects expose only `'self'`. Origins containing CSP delimiters, whitespace, quotes, commas, semicolons, or backslashes are rejected rather than interpolated into a response header.
+
+For HTTPS deployments, nanollm sets **`Strict-Transport-Security: max-age=31536000`** only when the request uses TLS or `X-Forwarded-Proto` is the single value `https` (case-insensitive), and the request host is not `localhost`, a `.localhost` subdomain, or a loopback IP. Plain HTTP and localhost/loopback requests do not receive HSTS; `includeSubDomains` and `preload` are not set. Behind a reverse proxy, allow only a trusted proxy to set or overwrite `X-Forwarded-Proto` and pass the original request host through—this is the same trust boundary used for the Secure cookie decision. Do not forward an arbitrary client-supplied XFP value.
 
 ## Failover
 
@@ -245,7 +247,7 @@ This keeps prefix / prompt cache on the first healthy provider.
 | `POST` | `/api.typesafe.ai/v1/systemone` | yes | TypeSafe System One; only associations that list `typesafe_systemone` |
 | `GET` | `/` | no | 302 redirect to `/usage` |
 | `GET` | `/usage` | cookie | Usage tables and Chart.js graphs from `llm_call_index`; `Accept: application/json` returns the same `PageData` used by the HTML shell |
-| `GET` | `/calls` | cookie | Paginated slim call index; also supports `Accept: application/json` for partial navigation |
+| `GET` | `/calls` | cookie | Defaults to the last **30 days**; keyset **Previous/Next** pagination over the slim index, with `Accept: application/json` partial navigation |
 | `GET` | `/calls/{id}` | cookie | Reads only `meta.json`; returns metadata plus request/response/attachment URLs, never the request/response body bytes |
 | `GET` | `/calls/{id}/request` | cookie | Opt-in `s3.detail_proxy` streaming request-body route at the root path; 404 when the proxy is disabled |
 | `GET` | `/calls/{id}/response` | cookie | Opt-in `s3.detail_proxy` streaming response-body route at the root path; 404 when the proxy is disabled |
@@ -256,7 +258,10 @@ This keeps prefix / prompt cache on the first healthy provider.
 
 ### Admin rendering and partial navigation
 
-The Go template renders only `web/view/app.html`: the HTML skeleton, an `#app` mount point, and inert `<script type="application/json" id="nanollm-data">` initial `PageData`. Per-page Preact entries `login`, `calls`, `usage`, and `detail` hydrate that data; pages and reusable views live in `web/src/pages/` and `web/src/components/`. Normal browser navigations receive this shell, while requests with `Accept: application/json` receive the same page data without HTML.
+> [!IMPORTANT]
+> **Calls pagination is deliberately keyset-based:** the default window is the rolling last **30 days**, and the UI offers only **Previous/Next**. It does not run a total `COUNT`, show a total row/page count, or provide arbitrary numeric page jumps.
+
+The Go template renders only `web/view/app.html`: the HTML skeleton, an initially empty `#app` mount point, and inert `<script type="application/json" id="nanollm-data">` initial `PageData`. Per-page Preact entries `login`, `calls`, `usage`, and `detail` **client-render (CSR)** that data into the empty mount point; there is no server-rendered page markup to hydrate. Pages and reusable views live in `web/src/pages/` and `web/src/components/`. Normal browser navigations receive this shell, while requests with `Accept: application/json` receive the same page data without HTML. Because the shell embeds `PageData`, its HTML byte size is data-dependent; a fixture's HTML byte count is not a universal size limit.
 
 Usage/Calls filter and pagination navigation fetches the current path with that Accept header, updates state in place, and uses `history.pushState` plus `popstate` for history navigation—no full-page refresh. esbuild bundles the TypeScript/TSX entries as browser IIFEs, PostCSS compiles Tailwind 4 for `main.css`, and both use content-hashed `[name]-[hash]` output under `web/dist`, which remains embedded into the Go binary and served from `/static/`.
 
@@ -287,12 +292,12 @@ Only `LLMCallIndex` / `llm_call_index` is AutoMigrated. Its fields are:
 | `ttfb_ms` | Request sent to first upstream response body byte; zero without a body byte |
 | `first_token_ms` | First output-eligible streaming token latency; zero when not measurable |
 | `output_speed` | Output tokens/sec between the first token and protocol completion marker; zero when not measurable |
-| `http_status` | Upstream HTTP status; zero when no HTTP response arrived |
+| `http_status` | Upstream HTTP status; zero when no upstream HTTP response arrived, except a local request-rewrite failure, which records **400** with `response_mode=none` |
 | `error` | Upstream/transport/rewrite/copy error, including `canceled`; never replaced by an S3 error |
 | `s3_prefix` | Per-call relative object prefix `calls/yyyy/mm/dd/ULID`; empty in index-only mode |
 | `s3_missing` | Set when any detail-archive write step fails; does not reclassify the upstream outcome |
-| `request_bytes`, `response_bytes` | Rewritten request bytes before extraction, and raw upstream response transcript bytes before extraction/JSON-string encoding; never compressed S3 object sizes |
-| `file_count` | Number of unique extracted attachment descriptors for the call |
+| `request_bytes`, `response_bytes` | Rewritten request bytes before extraction, and raw upstream response transcript bytes before extraction/JSON-string encoding; never compressed S3 object sizes. For a failover-eligible 502/503/504, `response_bytes` counts only the capped **256 KiB maximum** read/archived portion |
+| `file_count` | Number of extracted attachment descriptors for the call—not a count of all inline payloads and not proof that uploads or the manifest completed; zero when extraction is skipped or no descriptor is extracted |
 
 There are intentionally no `request_json`, `response_json`, or attachment blob columns. All Usage and Calls SQL reads use this table. S3 lifecycle expiration does not delete these indexes.
 
@@ -328,9 +333,9 @@ The general forms are `<prefix>/calls/yyyy/mm/dd/ULID/{request.json,response.jso
 - Each per-call `files/{seq}-{sha}-{name}` object is a **JSON descriptor**, not attachment bytes. It records `sha256`, `mime_type`, `size`, `name`, `key`, and `file_key`.
 - Real attachment bytes exist only at content-addressed **`files/{sha256}`** and are deduplicated across calls. The per-call descriptor points to that object. There is no reference count or application garbage collector.
 - `meta.json` contains the slim `call` plus its `files` descriptors and is written last as the call-level manifest/commit mark. A failed earlier write can leave partial objects. Detail reads always treat this manifest—not the advisory `s3_missing` flag—as the completeness boundary.
-- Multimodal base64 is replaced by `<file:{sha256}>` only in the archived JSON copy. Data URLs, Anthropic base64 sources, OpenAI audio/`b64_json`, and System One image assets are supported. Bodies larger than 16 MiB skip extraction; an individual decoded file larger than 16 MiB remains inline in the archive.
+- Multimodal base64 is replaced by `<file:{sha256}>` only in the archived JSON copy. Data URLs, Anthropic base64 sources, OpenAI audio/`b64_json`, and System One image assets are supported. Bodies larger than **16 MiB − 1 byte (16,777,215 bytes)**—that is, bodies of 16 MiB or more—skip extraction. Decoded payloads smaller than **32 bytes** are not extracted; an individual decoded file larger than 16,777,215 bytes remains inline in the archive.
 
-JSON uploads use S3 `PutObject` streaming. Request/response JSON at or above `gzip_threshold` is compressed through a streaming pipe; the default threshold is **1 MiB**, and **0 disables gzip**. Responses larger than 16 MiB spill from the in-memory log to a mode-0600 temporary file under the dedicated `nanollm-spool` temporary directory and are uploaded **in full**, not truncated. Startup best-effort cleans stale entries in that directory before archive workers start; normal cleanup and cleanup failures are logged without changing proxy responses. SSE/NDJSON files are encoded as JSON strings in a streaming pass. SSE log coalescing flushes merged runs at a fixed byte budget so pending state cannot grow into the complete transcript. The slim index is committed synchronously, then object archiving runs on a single worker with a 64-call bounded queue; a full queue applies backpressure, and graceful shutdown drains accepted jobs after in-flight requests finish. The worker removes the spool file after its archive attempt. Large JSON usage fields are scanned incrementally from the file rather than reading the whole response back into memory.
+JSON uploads use S3 `PutObject` streaming. Request/response JSON at or above `gzip_threshold` is compressed through a streaming pipe; the default threshold is **1 MiB**, and **0 disables gzip**. Responses larger than **16 MiB − 1 byte** spill from the in-memory log to a mode-0600 temporary file under the dedicated `nanollm-spool` temporary directory and are uploaded **in full**, not truncated. The exception is a failover-eligible catastrophic **502/503/504** response: nanollm reads and archives at most **256 KiB** of that upstream error body so it can try the next provider promptly. Startup best-effort cleans stale entries in that directory before archive workers start; normal cleanup and cleanup failures are logged without changing proxy responses. SSE/NDJSON files are encoded as JSON strings in a streaming pass. SSE log coalescing flushes merged runs at a fixed byte budget so pending state cannot grow into the complete transcript. The slim index is committed synchronously, then object archiving runs on a single worker with a 64-call bounded queue; a full queue applies backpressure, and graceful shutdown drains accepted jobs after in-flight requests finish. The worker removes the spool file after its archive attempt. Large JSON usage fields are scanned incrementally from the file rather than reading the whole response back into memory.
 
 Unknown-length, non-seekable upload streams are measured through a temporary file so providers that require `Content-Length` (including MinIO) accept them; this does not buffer the body in memory and the file is removed after the request. Unknown-length JSON is measured before applying the gzip threshold, so small streams are not compressed unconditionally.
 
@@ -350,13 +355,23 @@ If S3 is completely unconfigured, startup logs a WARN and nanollm remains availa
 
 ### Admin on-demand reads and body delivery
 
-Usage and Calls list queries never load S3 blobs. Opening `/calls/{id}` reads only the small `meta.json` manifest; the admin HTML/JSON response contains slim call metadata, attachment descriptors, and request/response/attachment URLs—not request/response bodies. A missing manifest (or detail storage not configured for that row) returns **404 `s3_missing`**; other metadata reads or URL-signing failures return **502 `object storage unavailable`**.
+Usage and Calls list queries never load S3 blobs. Opening `/calls/{id}` reads only the small `meta.json` manifest; the admin HTML/JSON response contains slim call metadata, attachment descriptors, and request/response/attachment URLs—not request/response bodies. A missing manifest (or detail storage not configured for that row) returns **404 `s3_missing`**; a stored `meta.json` larger than the **4 MiB** admin read limit returns **413 `stored object exceeds admin read limit`**; corrupt manifest JSON returns **500 `invalid metadata`**; other metadata reads or URL-signing failures return **502 `object storage unavailable`**.
 
 By default (`s3.detail_proxy=false`), `request_url` and `response_url` are public/presigned object-storage URLs. The browser fetches request and response independently, each with its own loading/error state and `credentials: "omit"`, so no admin cookie is sent cross-origin. Standard browser HTTP handling transparently decompresses archived gzip. If a direct body GET returns **403**, that body refetches `/calls/{id}` with `Accept: application/json` to obtain fresh metadata/URLs and retries **exactly once**; concurrent request/response refreshes share one in-flight metadata request, and body fetches are aborted on component unload. A persistent provider error or CORS failure is shown only in that body's panel.
 
 Attachments are not fetched into JavaScript memory: images, video, and audio use direct `<img>`/`<video>`/`<audio>` URLs, while other files use `<a download>` links. `/files/{sha}` remains a cookie-authenticated 302 redirect to the same kind of object-storage URL; nanollm does not proxy attachment bytes.
 
-`S3_DETAIL_PROXY=true` or YAML `s3.detail_proxy: true` is an optional fallback for environments where browser CORS cannot be configured. It changes the body URLs to the cookie-authenticated **root** routes `GET /calls/{id}/request` and `GET /calls/{id}/response` (not `/admin/api/...`). nanollm reads and transparently decompresses the selected object, then streams it to the browser without buffering the whole body and without an HTML preview size cap. Missing objects are 404 and other object-store failures are 502 on these routes. The proxy is **disabled by default**: when enabled, request/response bytes pass through nanollm again, consuming server bandwidth and connection resources, so direct object-storage delivery remains the preferred mode.
+`S3_DETAIL_PROXY=true` or YAML `s3.detail_proxy: true` is an optional fallback for environments where browser CORS cannot be configured. It changes the body URLs to the cookie-authenticated **root** routes `GET /calls/{id}/request` and `GET /calls/{id}/response` (not `/admin/api/...`). nanollm reads and transparently decompresses the selected object, then streams it to the browser without buffering the whole body; the streaming body route has no full-body preview buffer or preview-size cap. Missing objects are 404 and other object-store failures are 502 on these routes. The proxy is **disabled by default**: when enabled, request/response bytes pass through nanollm again, consuming server bandwidth and connection resources, so direct object-storage delivery remains the preferred mode.
+
+### Admin and storage troubleshooting
+
+- **Startup WARN with no details:** S3 is completely unconfigured; proxying and slim Usage/Calls indexes still work in index-only mode. A partially enabled S3 mapping instead fails fast—check bucket, region, both credentials, URLs, booleans, TTL, gzip threshold, and prefix.
+- **Successful upstream call with `s3_missing=true`:** this does not change the upstream outcome. Check storage network, bucket/prefix, and Put/Get/Head permissions; the flag is advisory and `meta.json` remains the read-path commit mark.
+- **Detail metadata 404 / 413 / 502:** respectively check for a missing/expired manifest, a `meta.json` over 4 MiB, or another read/signing failure. A corrupt manifest is invalid metadata, not proof that the object is absent.
+- **Repeated direct-body 403 or CORS failure:** the UI refreshes metadata and retries only once. Check TTL/signature/policy and configure CORS on the actual browser-facing endpoint/CDN; network reachability, authorization, and CORS are separate requirements.
+- **Concurrent failed logins return 429:** one failed attempt already holds the global one-second failure slot; this is intentional and is not derived from XFF/client IP.
+- **No HSTS on local HTTP:** expected. HSTS requires TLS or trusted single-value XFP=https (case-insensitive) and a non-localhost/non-loopback host.
+- **MySQL rows remain after object lifecycle expiry:** expected; provider lifecycle deletes objects, not slim index rows.
 
 ## S3 configuration
 
@@ -388,6 +403,8 @@ Generic variables (including the two S3-only additions `S3_PREFIX` and `S3_GZIP_
 | `S3_PREFIX` | `s3.prefix` |
 | `S3_GZIP_THRESHOLD` | `s3.gzip_threshold`; non-negative byte count |
 
+Only the **`S3_DETAIL_PROXY` environment variable** is non-enabling by itself. In contrast, any non-null YAML **`s3:` mapping enables S3**, including a mapping containing only `detail_proxy: true`; such an incomplete mapping fails startup validation rather than selecting index-only mode.
+
 Vendor aliases are:
 
 | Tier | Endpoint | Bucket | Region | Access key ID | Secret access key | Other |
@@ -412,6 +429,8 @@ PUBLIC_BASE_URL > PUBLIC_ENDPOINT + bucket addressing > ENDPOINT + bucket addres
 | 1 | `S3_PUBLIC_BASE_URL` / `s3.public_base_url` | Exact **`<base>/<objectKey>`**. No bucket segment or virtual-host bucket is added; this mode wins even when `public_endpoint` is also set |
 | 2 | `S3_PUBLIC_ENDPOINT` / `s3.public_endpoint`, without a base URL | Public endpoint plus normal S3 bucket addressing (path-style or virtual-host) |
 | 3 | Only `S3_ENDPOINT` / `s3.endpoint` | `public_endpoint` inherits the internal endpoint, then uses normal bucket addressing |
+
+For public-endpoint bucket addressing, nanollm's explicit switch is **`use_path_style`**: `localhost` is **not** forced to path-style by a hostname special case. The AWS SDK automatically uses path-style for IP-literal endpoints; set `use_path_style` explicitly for the addressing your S3-compatible deployment requires and verify the resulting browser URL, especially for `localhost` versus an IP such as `127.0.0.1`. Exact `public_base_url` mode remains separate and never adds a bucket.
 
 If both endpoints are empty for AWS, the fallback public endpoint is `https://s3.<region>.amazonaws.com`. `public_endpoint` is otherwise a **complete, independent browser-facing S3 endpoint**: its scheme, host, port, and base path may all differ from the internal endpoint. nanollm does not derive it by string replacement; set the full public URL explicitly when inheritance is not appropriate.
 
@@ -438,7 +457,7 @@ Troubleshooting browser-facing URLs:
 
 Default direct body delivery requires **both** a browser-reachable selected public endpoint/base and a CORS rule that allows the admin origin. A reachable presigned/public URL without CORS still cannot be read by the Preact detail page; CORS does not replace object ACLs, signing, TLS, or network access. Configure CORS on the endpoint that the browser actually calls—for a CDN/custom base that may be the CDN rather than the origin bucket.
 
-Replace `https://admin.example.com` in every example with the admin UI's actual origin, including scheme and any non-default port, with no path. The required methods are `GET, HEAD`; expose `Content-Length`, `Content-Range`, and `ETag`. `AllowedHeaders` may be `*` as shown or narrowed to the headers the deployment requires.
+Replace `https://admin.example.com` in every example with the admin UI's actual origin, including scheme and any non-default port, with no path. **Only `GET` is required** for the detail page's simple body fetch; `HEAD` and `ExposeHeaders` such as `Content-Length`, `Content-Range`, and `ETag` are optional conveniences for external tooling, not requirements of the Preact UI. The examples retain those optional entries for tooling compatibility. `AllowedHeaders` may be `*` as shown or narrowed to the headers the deployment requires.
 
 #### Tencent COS XML
 
@@ -513,7 +532,7 @@ If neither the provider nor the browser-facing CDN can supply the required CORS 
 
 ### Production environment checklist
 
-The following generic example uses placeholders only. MySQL, admin, incoming API keys, and upstream credentials remain in the mounted YAML file.
+The following generic example uses placeholders only. MySQL, admin, incoming API keys, and upstream credentials remain in the mounted YAML file. The MySQL account needs connection/read/write privileges plus the `llm_call_index` **AutoMigrate/ALTER privileges**; an existing-table type/precision change is not zero-downtime (see the migration warning above). Create the bucket in advance and grant the runtime credentials **PutObject, GetObject, and HeadObject** on the configured prefix. The server must reach `S3_ENDPOINT`, while an admin browser must reach the selected public endpoint/base; direct bodies additionally require its CORS response. Lifecycle administration is a separate permission from runtime Put/Get/Head.
 
 ```bash
 NANOLLM_CONFIG=/config.yaml
@@ -733,29 +752,23 @@ Reproducibility note: the workflow currently references Actions by floating majo
 go test ./...
 ```
 
-Go 1.27+. The admin UI assets live in `web/` (bun + Preact/TypeScript; `web/dist` is git-ignored and embedded at build time), so run the frontend build before `go build` — the Dockerfile does it in an `oven/bun` stage. `bun test` runs the frontend component, partial-navigation, direct-body retry, and formatting tests with happy-dom. `config.yaml` holds secrets and is gitignored.
+Go 1.27.4+. The admin UI assets live in `web/` (bun + Preact/TypeScript; `web/dist` is git-ignored and embedded at build time), so run the frontend build before `go build` — the Dockerfile does it in an `oven/bun` stage. `bun test` runs the frontend component, partial-navigation, direct-body retry, and formatting tests with happy-dom. `config.yaml` holds secrets and is gitignored.
 
 Ordinary Go unit tests need no external MySQL or object store. `NANOLLM_TEST_MYSQL_DSN` opts into the MySQL usage-series test and must point to a **disposable MySQL 8.x** database because that test truncates `llm_call_index`.
 
-The real MinIO end-to-end test is opt-in:
+`TestRustFSRealEndToEnd` is opt-in and starts a disposable Docker container plus named volume, both removed by test cleanup:
 
 ```bash
-# Starts and cleans up a disposable Docker container (default minio/minio:latest).
-NANOLLM_TEST_MINIO=1 go test ./...
+# Uses the default local registry image 127.0.0.1:5001/superhive/rustfs:1.0.0.
+NANOLLM_TEST_S3=1 go test -run '^TestRustFSRealEndToEnd$' -v .
 
-# Select a mirrored image.
-NANOLLM_TEST_MINIO=1 \
-NANOLLM_TEST_MINIO_IMAGE=registry.example.com/minio/minio:latest \
-  go test ./...
-
-# Registry-less alternative: use an official local MinIO binary instead of Docker.
-# The test owns and cleans up the process and its temporary data directory.
-NANOLLM_TEST_MINIO=1 \
-NANOLLM_TEST_MINIO_BINARY=/usr/local/bin/minio \
-  go test ./...
+# Select another RustFS image explicitly.
+NANOLLM_TEST_S3=1 \
+NANOLLM_TEST_S3_IMAGE=registry.example.com/superhive/rustfs:1.0.0 \
+  go test -run '^TestRustFSRealEndToEnd$' -v .
 ```
 
-`NANOLLM_TEST_MINIO_IMAGE` selects the container image; `NANOLLM_TEST_MINIO_BINARY` takes the binary path and bypasses Docker. Do not point these tests at a persistent MinIO deployment or bucket.
+`NANOLLM_TEST_S3=1` enables the real RustFS test and `NANOLLM_TEST_S3_IMAGE` selects its image. There is no MinIO/Bitnami or local-binary compatibility path. Do not point this test at a persistent RustFS deployment or production bucket.
 
 ## License
 

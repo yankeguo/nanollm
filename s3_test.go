@@ -185,6 +185,57 @@ func TestObjectStorePublicBaseURL(t *testing.T) {
 	}
 }
 
+func TestObjectStoreRejectsAmbiguousPublicURLs(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*S3Config)
+	}{
+		{name: "IDN public endpoint", mutate: func(cfg *S3Config) { cfg.PublicEndpoint = "https://例子.example/archive" }},
+		{name: "IDN public base URL", mutate: func(cfg *S3Config) { cfg.PublicBaseURL = "https://例子.example/archive" }},
+		{name: "endpoint RawPath", mutate: func(cfg *S3Config) { cfg.PublicEndpoint = "https://public.example.com/archive%2Fprivate" }},
+		{name: "base RawPath", mutate: func(cfg *S3Config) { cfg.PublicBaseURL = "https://cdn.example.com/archive%2Fprivate" }},
+		{name: "endpoint dot segment", mutate: func(cfg *S3Config) { cfg.PublicEndpoint = "https://public.example.com/archive/./private" }},
+		{name: "base parent segment", mutate: func(cfg *S3Config) { cfg.PublicBaseURL = "https://cdn.example.com/archive/../private" }},
+		{name: "base encoded dot segment", mutate: func(cfg *S3Config) { cfg.PublicBaseURL = "https://cdn.example.com/archive/%2e/private" }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testS3Config("http://internal.example.com")
+			cfg.PublicEndpoint = "https://public.example.com"
+			tt.mutate(&cfg)
+			store, err := NewObjectStore(cfg)
+			require.Error(t, err)
+			assert.Nil(t, store)
+		})
+	}
+}
+
+func TestObjectStoreNormalizesPublicDefaultPorts(t *testing.T) {
+	for _, baseURL := range []bool{false, true} {
+		for _, publicRead := range []bool{false, true} {
+			t.Run(fmt.Sprintf("baseURL=%v/publicRead=%v", baseURL, publicRead), func(t *testing.T) {
+				cfg := testS3Config("http://internal.example.com:80/private")
+				cfg.PublicEndpoint = "https://public.example.com:443/archive"
+				cfg.PublicRead = publicRead
+				wantHost := "public.example.com"
+				if baseURL {
+					cfg.PublicBaseURL = "https://cdn.example.com:443/archive"
+					wantHost = "cdn.example.com"
+				}
+				store, err := NewObjectStore(cfg)
+				require.NoError(t, err)
+				rawURL, err := store.FileURL(context.Background(), testS3SHA)
+				require.NoError(t, err)
+				parsed, err := url.Parse(rawURL)
+				require.NoError(t, err)
+				assert.Equal(t, wantHost, parsed.Host)
+				assert.Equal(t, "https://"+wantHost, store.PublicOrigin())
+				assert.NotContains(t, rawURL, ":443")
+			})
+		}
+	}
+}
+
 func TestObjectStoreFileURLTTL(t *testing.T) {
 	cfg := testS3Config("http://internal.example.com")
 	cfg.PublicEndpoint = "https://public.example.com"
@@ -252,6 +303,34 @@ func TestObjectStorePublicURLIPv4UsesPathStyle(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "127.0.0.1:9000", parsed.Host)
 	assert.Equal(t, "/test-bucket/files/"+testS3SHA, parsed.Path)
+}
+
+func TestObjectStoreLocalhostAddressingUsesConfiguredStyle(t *testing.T) {
+	for _, pathStyle := range []bool{false, true} {
+		for _, publicRead := range []bool{false, true} {
+			t.Run(fmt.Sprintf("pathStyle=%v/publicRead=%v", pathStyle, publicRead), func(t *testing.T) {
+				cfg := testS3Config("http://localhost:9000")
+				cfg.UsePathStyle = pathStyle
+				cfg.PublicRead = publicRead
+				store, err := NewObjectStore(cfg)
+				require.NoError(t, err)
+				rawURL, err := store.FileURL(context.Background(), testS3SHA)
+				require.NoError(t, err)
+				parsed, err := url.Parse(rawURL)
+				require.NoError(t, err)
+				wantHost := "test-bucket.localhost:9000"
+				wantPath := "/files/" + testS3SHA
+				if pathStyle {
+					wantHost = "localhost:9000"
+					wantPath = "/test-bucket/files/" + testS3SHA
+				}
+				assert.Equal(t, wantHost, parsed.Host)
+				assert.Equal(t, wantPath, parsed.Path)
+				assert.Equal(t, "http://"+wantHost, store.PublicOrigin())
+				assert.Equal(t, publicRead, parsed.Query().Get("X-Amz-Signature") == "")
+			})
+		}
+	}
 }
 
 func TestObjectStorePutJSONAndGet(t *testing.T) {
@@ -376,9 +455,10 @@ func TestObjectStorePutFileDeduplicates(t *testing.T) {
 	body := []byte("a content-addressed attachment")
 	sha := fmt.Sprintf("%x", sha256.Sum256(body))
 	require.NoError(t, store.PutFile(context.Background(), sha, "image/png", bytes.NewReader(body), int64(len(body))))
-	require.NoError(t, store.PutFile(context.Background(), sha, "image/png", bytes.NewReader(body), int64(len(body))))
-	assert.Equal(t, 1, backend.methodCount("PUT"))
-	assert.Equal(t, 2, backend.methodCount("HEAD"))
+	require.NoError(t, store.PutFile(context.Background(), sha, "text/html", bytes.NewReader(body), int64(len(body))))
+	assert.Equal(t, 2, backend.methodCount("PUT"))
+	assert.Equal(t, 2, backend.methodCount("conditional PUT"))
+	assert.Zero(t, backend.methodCount("HEAD"), "content addressing uses If-None-Match instead of HEAD+PUT")
 	object := backend.object(t, "files/"+sha)
 	assert.Equal(t, body, object.body)
 	assert.Equal(t, "image/png", object.contentType)
@@ -477,6 +557,9 @@ func newTestS3Backend(bucket string) *testS3Backend {
 func (b *testS3Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.mu.Lock()
 	b.counts[r.Method]++
+	if r.Method == http.MethodPut && r.Header.Get("If-None-Match") == "*" {
+		b.counts["conditional PUT"]++
+	}
 	b.mu.Unlock()
 	prefix := "/" + b.bucket + "/"
 	if !strings.HasPrefix(r.URL.Path, prefix) {
@@ -496,6 +579,17 @@ func (b *testS3Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"test-etag"`)
 		w.WriteHeader(http.StatusOK)
 	case http.MethodPut:
+		if r.Header.Get("If-None-Match") == "*" {
+			b.mu.Lock()
+			_, exists := b.objects[key]
+			b.mu.Unlock()
+			if exists {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = io.WriteString(w, `<Error><Code>PreconditionFailed</Code><Message>object exists</Message></Error>`)
+				return
+			}
+		}
 		b.mu.Lock()
 		failMessage := b.failPutMessage
 		b.mu.Unlock()

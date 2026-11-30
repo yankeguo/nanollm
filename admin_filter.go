@@ -2,8 +2,6 @@ package main
 
 import (
 	"net/url"
-	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -55,7 +53,7 @@ func parseAdminFilter(q url.Values, now time.Time, kind string) adminFilter {
 		switch rng {
 		case "24h", "7d", "30d", "90d", "custom", "all":
 		default:
-			rng = "all"
+			rng = "30d"
 		}
 	} else {
 		switch rng {
@@ -73,13 +71,12 @@ func parseAdminFilter(q url.Values, now time.Time, kind string) adminFilter {
 		from, okFrom := parseAdminTime(q.Get("from"), loc)
 		to, okTo := parseAdminTime(q.Get("to"), loc)
 		if !okFrom || !okTo || !to.After(from) || (kind == "usage" && to.Sub(from) > maxAdminUsageRange) {
+			f.Range = "7d"
 			if kind == "calls" {
-				f.Range = "all"
-			} else {
-				f.Range = "7d"
-				f.Bounded = true
-				f.From, f.To = presetWindow("7d", now)
+				f.Range = "30d"
 			}
+			f.Bounded = true
+			f.From, f.To = presetWindow(f.Range, now)
 			break
 		}
 		f.Bounded = true
@@ -177,7 +174,7 @@ func (f adminFilter) values(kind string) url.Values {
 	v := url.Values{}
 	switch {
 	case f.Range == "":
-	case kind == "calls" && f.Range == "all":
+	case kind == "calls" && f.Range == "30d":
 	case kind == "usage" && f.Range == "7d":
 	default:
 		v.Set("range", f.Range)
@@ -240,7 +237,7 @@ func makeAdminFilterData(f adminFilter, kind string, opts filterOptions) adminFi
 	// RangeParam mirrors values(): omit the range hidden input when it is the
 	// kind's default so the dimension form does not pin it explicitly.
 	rangeParam := f.Range
-	if rangeParam == "" || (kind == "usage" && rangeParam == "7d") || (kind == "calls" && rangeParam == "all") {
+	if rangeParam == "" || (kind == "usage" && rangeParam == "7d") || (kind == "calls" && rangeParam == "30d") {
 		rangeParam = ""
 	}
 	data := adminFilterData{
@@ -289,53 +286,20 @@ func mergeOption(opts []string, extra string) []string {
 	return append([]string{extra}, opts...)
 }
 
-func pagerURL(f adminFilter, page int64) string {
+// callsCursorURL preserves every filter while replacing navigation state with
+// an exclusive ULID keyset cursor. before moves to older IDs; after moves to
+// newer IDs. Empty cursors identify the newest page.
+func callsCursorURL(f adminFilter, before, after string) string {
 	v := f.values("calls")
-	if page > 1 {
-		v.Set("page", strconv.FormatInt(page, 10))
+	if before != "" {
+		v.Set("before", before)
+	}
+	if after != "" {
+		v.Set("after", after)
 	}
 	enc := v.Encode()
 	if enc == "" {
 		return "/calls"
 	}
 	return "/calls?" + enc
-}
-
-// pagerItem is one slot of the calls pager: either a numbered page link or an
-// ellipsis gap.
-type pagerItem struct {
-	Num    int64  `json:"num"`
-	URL    string `json:"url"`
-	Active bool   `json:"active"`
-	Gap    bool   `json:"gap"`
-}
-
-// pagerItems builds a compact numbered window around page: the first and last
-// page plus current ±2, with ellipsis gaps between runs.
-func pagerItems(f adminFilter, page int, totalPages int64) []pagerItem {
-	if totalPages < 1 {
-		totalPages = 1
-	}
-	show := map[int64]bool{1: true, totalPages: true}
-	current := int64(page)
-	for p := current - 2; p <= current+2; p++ {
-		if p >= 1 && p <= totalPages {
-			show[p] = true
-		}
-	}
-	pages := make([]int64, 0, len(show))
-	for p := range show {
-		pages = append(pages, p)
-	}
-	slices.Sort(pages)
-	items := make([]pagerItem, 0, len(pages)+2)
-	var prev int64
-	for _, p := range pages {
-		if prev > 0 && p-prev > 1 {
-			items = append(items, pagerItem{Gap: true})
-		}
-		items = append(items, pagerItem{Num: p, URL: pagerURL(f, p), Active: p == current})
-		prev = p
-	}
-	return items
 }
