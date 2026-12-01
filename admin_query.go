@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -10,6 +11,12 @@ import (
 )
 
 const adminDistinctLimit = 200
+const maxAdminNumericOffset int64 = 10000
+
+var (
+	errAdminPageOutOfRange = errors.New("page exceeds total pages")
+	errAdminPageTooDeep    = errors.New("numeric page is in the deep middle; use before/after cursors")
+)
 
 type usageBucket struct {
 	Bucket       string
@@ -189,6 +196,70 @@ func queryDistinct(db *gorm.DB, f adminFilter, col string) ([]string, error) {
 	return names, err
 }
 
+const callListSelect = "id, created_at, model, provider, api_key_name, input_tokens, output_tokens, cache_tokens, response_mode, ttfb_ms, first_token_ms, output_speed, http_status, error, s3_missing, (s3_prefix != '') AS has_detail"
+
+type adminNumericPagePlan struct {
+	TotalPages int64
+	Offset     int
+	Limit      int
+	Ascending  bool
+}
+
+// planAdminNumericPage chooses the cheaper end of the ordered index. Head pages
+// scan descending from newest; tail pages scan ascending from oldest and are
+// reversed afterwards. Both ends are capped, while an unbounded deep-middle
+// OFFSET is rejected in favour of the existing keyset contract.
+func planAdminNumericPage(total, page int64, limit int) (adminNumericPagePlan, error) {
+	if total == 0 && page == 1 {
+		return adminNumericPagePlan{}, nil
+	}
+	totalPages := (total + int64(limit) - 1) / int64(limit)
+	if page < 1 || page > totalPages {
+		return adminNumericPagePlan{}, errAdminPageOutOfRange
+	}
+	headOffset := (page - 1) * int64(limit)
+	tailOffset := max(total-page*int64(limit), 0)
+	pageRows := min(int64(limit), total-headOffset)
+	plan := adminNumericPagePlan{TotalPages: totalPages, Limit: int(pageRows)}
+	switch {
+	case headOffset <= tailOffset && headOffset < maxAdminNumericOffset:
+		plan.Offset = int(headOffset)
+	case tailOffset+pageRows <= maxAdminNumericOffset:
+		plan.Offset = int(tailOffset)
+		plan.Ascending = true
+	default:
+		return adminNumericPagePlan{}, errAdminPageTooDeep
+	}
+	return plan, nil
+}
+
+func listCallsPage(db *gorm.DB, f adminFilter, page int64, limit int) (rows []callListRow, total, totalPages int64, err error) {
+	q := applyAdminFilter(db.Model(&LLMCallIndex{}), f, "")
+	if err = q.Count(&total).Error; err != nil {
+		return nil, 0, 0, err
+	}
+	plan, err := planAdminNumericPage(total, page, limit)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	totalPages = plan.TotalPages
+	if total == 0 {
+		return []callListRow{}, 0, 0, nil
+	}
+	order := "id DESC"
+	if plan.Ascending {
+		order = "id ASC"
+	}
+	err = q.Select(callListSelect).Order(order).Offset(plan.Offset).Limit(plan.Limit).Find(&rows).Error
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if plan.Ascending {
+		slices.Reverse(rows)
+	}
+	return rows, total, totalPages, nil
+}
+
 // listCalls fetches one keyset page plus a single lookahead row. ULIDs are the
 // primary key and sort lexicographically in creation order. Reverse navigation
 // reads the nearest newer rows in ascending order, then restores descending
@@ -203,8 +274,7 @@ func listCalls(db *gorm.DB, f adminFilter, before, after string, limit int) (row
 	default:
 		q = q.Order("id DESC")
 	}
-	err = q.Select("id, created_at, model, provider, api_key_name, input_tokens, output_tokens, cache_tokens, response_mode, ttfb_ms, first_token_ms, output_speed, http_status, error, s3_missing, (s3_prefix != '') AS has_detail").
-		Limit(limit + 1).Find(&rows).Error
+	err = q.Select(callListSelect).Limit(limit + 1).Find(&rows).Error
 	if err != nil {
 		return nil, false, false, err
 	}

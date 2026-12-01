@@ -866,19 +866,15 @@ func TestAdminCallsKeysetTraversalHasNoCountOffsetAndDefaultsTo7Days(t *testing.
 	require.Len(t, first.page.Calls.Rows, adminPageSize)
 	require.Empty(t, first.page.Calls.Prev)
 	require.NotEmpty(t, first.page.Calls.Next)
-	var shape struct {
-		Calls map[string]json.RawMessage `json:"calls"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(first.raw), &shape))
-	for _, legacy := range []string{"total", "page", "total_pages", "pages"} {
-		require.NotContains(t, shape.Calls, legacy)
-	}
-	second := get(first.page.Calls.Next)
+	filter := parseAdminFilter(url.Values{"model": []string{"fast"}, "outcome": []string{"ok"}}, now, "calls")
+	second := get(callsCursorURL(filter, first.page.Calls.Rows[len(first.page.Calls.Rows)-1].ID, ""))
 	require.Len(t, second.page.Calls.Rows, adminPageSize)
+	require.Zero(t, second.page.Calls.Page)
 	require.NotEmpty(t, second.page.Calls.Prev)
 	require.NotEmpty(t, second.page.Calls.Next)
 	require.Contains(t, second.page.Calls.Next, "model=fast")
 	require.Contains(t, second.page.Calls.Next, "outcome=ok")
+	statements.Reset()
 	third := get(second.page.Calls.Next)
 	require.Len(t, third.page.Calls.Rows, 23)
 	require.NotEmpty(t, third.page.Calls.Prev)
@@ -912,17 +908,80 @@ func TestAdminCallsKeysetTraversalHasNoCountOffsetAndDefaultsTo7Days(t *testing.
 	require.Contains(t, sql, "ID > ")
 }
 
-func TestAdminCallsRejectsLegacyNumericAndDeepOffsetPagination(t *testing.T) {
+func TestAdminCallsNumericPagesTotalsFiltersAndBounds(t *testing.T) {
 	db := openCallLoggerTestDB(t)
+	now := time.Now().UTC()
+	for i := range 123 {
+		require.NoError(t, db.Create(&LLMCallIndex{
+			ID: testAdminCallULID(i), CreatedAt: now.Add(-time.Minute), Model: "fast",
+			Provider: "primary", APIKeyName: "alice", HTTPStatus: 200, S3Prefix: "calls/test",
+		}).Error)
+	}
 	server := NewServer(adminTestCfg(), nil, db)
-	for _, target := range []string{
-		"/calls?page=2", "/calls?page=1000000", "/calls?offset=50000000",
-		"/calls?before=not-a-ulid", "/calls?before=01J4ZQ7K6N4W8F3R2T5Y8M9P0A&after=01J4ZQ7K6N4W8F3R2T5Y8M9P0A",
-	} {
+	get := func(target string, status int) adminPageData {
+		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, target, nil)
 		req.Header.Set("Accept", "application/json")
 		rec := httptest.NewRecorder()
 		server.handleAdminCalls(rec, req)
-		require.Equal(t, http.StatusBadRequest, rec.Code, target)
+		require.Equal(t, status, rec.Code, rec.Body.String())
+		var page adminPageData
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+		return page
 	}
+	first := get("/calls?page=1&model=fast&outcome=ok", http.StatusOK)
+	require.Equal(t, int64(123), first.Calls.Total)
+	require.Equal(t, int64(3), first.Calls.TotalPages)
+	require.Equal(t, int64(1), first.Calls.Page)
+	require.Len(t, first.Calls.Rows, 50)
+	require.Empty(t, first.Calls.Prev)
+	require.Contains(t, first.Calls.Next, "page=2")
+	require.Contains(t, first.Calls.Next, "model=fast")
+	require.Contains(t, first.Calls.Next, "outcome=ok")
+	require.Contains(t, first.Calls.Rows[0].DetailURL, "page=1")
+	require.Equal(t, testAdminCallULID(122), first.Calls.Rows[0].ID)
+
+	second := get(first.Calls.Next, http.StatusOK)
+	require.Equal(t, int64(2), second.Calls.Page)
+	require.Len(t, second.Calls.Rows, 50)
+	require.Equal(t, testAdminCallULID(72), second.Calls.Rows[0].ID)
+	last := get(second.Calls.Next, http.StatusOK)
+	require.Equal(t, int64(3), last.Calls.Page)
+	require.Len(t, last.Calls.Rows, 23)
+	require.Equal(t, testAdminCallULID(22), last.Calls.Rows[0].ID)
+	require.Equal(t, testAdminCallULID(0), last.Calls.Rows[22].ID)
+	require.Empty(t, last.Calls.Next)
+
+	empty := get("/calls?page=1&model=missing", http.StatusOK)
+	require.Zero(t, empty.Calls.Total)
+	require.Zero(t, empty.Calls.TotalPages)
+	require.Empty(t, empty.Calls.Rows)
+	for _, target := range []string{
+		"/calls?page=0", "/calls?page=-1", "/calls?page=nope", "/calls?page=4",
+		"/calls?page=1000000", "/calls?offset=50000000",
+		"/calls?page=2&before=01J4ZQ7K6N4W8F3R2T5Y8M9P0A",
+		"/calls?before=not-a-ulid", "/calls?before=01J4ZQ7K6N4W8F3R2T5Y8M9P0A&after=01J4ZQ7K6N4W8F3R2T5Y8M9P0A",
+	} {
+		get(target, http.StatusBadRequest)
+	}
+}
+
+func TestAdminNumericPagePlanCapsDeepMiddleButKeepsBothEnds(t *testing.T) {
+	const total = int64(1_000_000)
+	for _, page := range []int64{1, 2, 200, 19_999, 20_000} {
+		plan, err := planAdminNumericPage(total, page, adminPageSize)
+		require.NoError(t, err, page)
+		require.Less(t, int64(plan.Offset), maxAdminNumericOffset)
+		require.Equal(t, int64(20_000), plan.TotalPages)
+	}
+	for _, page := range []int64{201, 500, 10_000, 19_800} {
+		_, err := planAdminNumericPage(total, page, adminPageSize)
+		require.ErrorIs(t, err, errAdminPageTooDeep, page)
+	}
+	plan, err := planAdminNumericPage(total, 20_000, adminPageSize)
+	require.NoError(t, err)
+	require.True(t, plan.Ascending)
+	require.Zero(t, plan.Offset, "last page must not perform a deep OFFSET")
+	_, err = planAdminNumericPage(123, 4, adminPageSize)
+	require.ErrorIs(t, err, errAdminPageOutOfRange)
 }

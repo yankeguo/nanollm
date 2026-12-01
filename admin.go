@@ -6,6 +6,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -165,8 +166,8 @@ func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	if q.Has("page") || q.Has("offset") {
-		writeAdminError(w, r, http.StatusBadRequest, "numeric pagination is not supported; use before/after cursors")
+	if q.Has("offset") {
+		writeAdminError(w, r, http.StatusBadRequest, "offset pagination is not supported; use page or before/after cursors")
 		return
 	}
 	before, after := strings.TrimSpace(q.Get("before")), strings.TrimSpace(q.Get("after"))
@@ -183,7 +184,82 @@ func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	f := parseAdminFilter(q, time.Now().UTC(), "calls")
-	rows, hasNewer, hasOlder, err := listCalls(s.DB, f, before, after, adminPageSize)
+	numeric := before == "" && after == ""
+	page := int64(1)
+	if q.Has("page") {
+		if !numeric {
+			writeAdminError(w, r, http.StatusBadRequest, "page and before/after cursors are mutually exclusive")
+			return
+		}
+		raw := strings.TrimSpace(q.Get("page"))
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 1 {
+			writeAdminError(w, r, http.StatusBadRequest, "page must be a positive integer")
+			return
+		}
+		page = parsed
+	}
+
+	var rows []callListRow
+	var prev, next string
+	var total, totalPages int64
+	var err error
+	lv := f.values("calls")
+	if numeric {
+		rows, total, totalPages, err = listCallsPage(s.DB, f, page, adminPageSize)
+		if err == nil {
+			lv.Set("page", strconv.FormatInt(page, 10))
+			if len(rows) > 0 {
+				if page > 1 {
+					if _, planErr := planAdminNumericPage(total, page-1, adminPageSize); planErr == nil {
+						prev = callsPageURL(f, page-1)
+					} else {
+						prev = callsCursorURL(f, "", rows[0].ID)
+					}
+				}
+				if page < totalPages {
+					if _, planErr := planAdminNumericPage(total, page+1, adminPageSize); planErr == nil {
+						next = callsPageURL(f, page+1)
+					} else {
+						next = callsCursorURL(f, rows[len(rows)-1].ID, "")
+					}
+				}
+			}
+		}
+	} else {
+		var hasNewer, hasOlder bool
+		rows, hasNewer, hasOlder, err = listCalls(s.DB, f, before, after, adminPageSize)
+		if err == nil {
+			if len(rows) > 0 {
+				if hasNewer {
+					prev = callsCursorURL(f, "", rows[0].ID)
+				}
+				if hasOlder {
+					next = callsCursorURL(f, rows[len(rows)-1].ID, "")
+				}
+			} else if before != "" && hasNewer {
+				// A stale cursor can outlive its rows. Still provide a route back to the
+				// nearest newer page without falling back to an unbounded page number.
+				prev = callsCursorURL(f, "", before)
+			} else if after != "" && hasOlder {
+				next = callsCursorURL(f, after, "")
+			}
+			if before != "" {
+				lv.Set("before", before)
+			}
+			if after != "" {
+				lv.Set("after", after)
+			}
+		}
+	}
+	if errors.Is(err, errAdminPageOutOfRange) {
+		writeAdminError(w, r, http.StatusBadRequest, "page exceeds total pages")
+		return
+	}
+	if errors.Is(err, errAdminPageTooDeep) {
+		writeAdminError(w, r, http.StatusBadRequest, "numeric jumps are limited to 10000 rows from either end; use before/after cursors for deep history")
+		return
+	}
 	if err != nil {
 		log.Println("admin calls:", err)
 		http.Error(w, "query failed", http.StatusInternalServerError)
@@ -194,28 +270,6 @@ func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
 		log.Println("admin calls options:", err)
 		http.Error(w, "query failed", http.StatusInternalServerError)
 		return
-	}
-	var prev, next string
-	if len(rows) > 0 {
-		if hasNewer {
-			prev = callsCursorURL(f, "", rows[0].ID)
-		}
-		if hasOlder {
-			next = callsCursorURL(f, rows[len(rows)-1].ID, "")
-		}
-	} else if before != "" && hasNewer {
-		// A stale cursor can outlive its rows. Still provide a route back to the
-		// nearest newer page without falling back to an unbounded page number.
-		prev = callsCursorURL(f, "", before)
-	} else if after != "" && hasOlder {
-		next = callsCursorURL(f, after, "")
-	}
-	lv := f.values("calls")
-	if before != "" {
-		lv.Set("before", before)
-	}
-	if after != "" {
-		lv.Set("after", after)
 	}
 	detailQuery := lv.Encode()
 	if rows == nil {
@@ -230,7 +284,16 @@ func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
 	filter := makeAdminFilterData(f, "calls", opts)
 	data := newAdminPageData("calls", "nanollm admin — calls", "calls", f)
 	data.Filter = &filter
-	data.Calls = &adminCallsData{Rows: rows, Prev: prev, Next: next}
+	data.Calls = &adminCallsData{
+		Rows: rows, Prev: prev, Next: next, Total: total, TotalPages: totalPages,
+		Page: page, PageSize: adminPageSize, MaxOffset: maxAdminNumericOffset,
+		BaseURL: callsCursorURL(f, "", ""),
+	}
+	if !numeric {
+		data.Calls.Page = 0
+		data.Calls.PageSize = 0
+		data.Calls.MaxOffset = 0
+	}
 	s.renderAdmin(w, r, data)
 }
 
@@ -245,6 +308,11 @@ func (s *Server) handleAdminCall(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := parseAdminFilter(q, time.Now().UTC(), "calls")
 	detail.BackURL = callsCursorURL(f, q.Get("before"), q.Get("after"))
+	if q.Get("before") == "" && q.Get("after") == "" && q.Has("page") {
+		if page, err := strconv.ParseInt(q.Get("page"), 10, 64); err == nil && page > 0 {
+			detail.BackURL = callsPageURL(f, page)
+		}
+	}
 	data := newAdminPageData("detail", "nanollm admin — call "+detail.Call.ID, "calls", f)
 	data.Detail = &detail
 	s.renderAdmin(w, r, data)

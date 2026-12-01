@@ -77,7 +77,7 @@ func TestAdminDetailJSONHasOnlyMetadataAndURLs(t *testing.T) {
 	require.Equal(t, call.ID, detail.Call.ID)
 	require.Equal(t, int64(len(requestBody)), detail.Call.RequestBytes)
 	require.Equal(t, int64(len(responseBody)), detail.Call.ResponseBytes)
-	require.Equal(t, "/calls?model=fast", detail.BackURL)
+	require.Equal(t, "/calls?model=fast&page=2", detail.BackURL)
 	require.True(t, detail.Direct)
 	require.Equal(t, "https://public.example.com", detail.PublicOrigin)
 	require.Contains(t, detail.RequestURL, "/request.json")

@@ -753,14 +753,14 @@ mc ilm rule add myminio/nanollm --prefix "nanollm/files/" --expire-days 30
 | `GET /login`、`POST /login` | 登录页公开 | 管理员登录；全局失败槽持槽 1 秒，期间额外错误登录立即 429 |
 | `POST /logout` | Cookie | 清除会话 |
 | `GET /usage` | Cookie | Usage 表格与 Chart.js 图表；`Accept: application/json` 返回与 HTML 初始数据相同的 `PageData` |
-| `GET /calls` | Cookie | 默认最近 **30 天**；slim 索引 keyset **上一页/下一页**，支持 `Accept: application/json` 局部导航 |
+| `GET /calls` | Cookie | 默认最近 **7 天**；slim 索引数字 `page=N` 分页及旧 `before`/`after` 游标，支持 `Accept: application/json` 局部导航 |
 | `GET /calls/{id}` | Cookie | 只读 `meta.json`，返回元数据与正文/附件 URL，不返回 request/response 正文 |
 | `GET /calls/{id}/request` | Cookie | 可选 `s3.detail_proxy` 根路径流式 request 正文；代理关闭时为 404 |
 | `GET /calls/{id}/response` | Cookie | 可选 `s3.detail_proxy` 根路径流式 response 正文；代理关闭时为 404 |
 | `GET /files/{sha}` | Cookie | 302 到 public/presign 附件 URL |
 | `GET /static/` | 无 | 自托管、内容哈希的静态资源，不含 secret；仅哈希文件使用 immutable 缓存，目录与缺失回退资源 404 且不缓存为 immutable |
 
-> **Calls 分页语义：默认滚动最近 7 天，使用 keyset 上一页/下一页；不执行全量 COUNT，不显示总行数/总页数，也不提供任意数字跳页。**
+> **Calls 分页语义：默认滚动最近 7 天。数字 `page=N` 分页执行一次筛选后的 COUNT，并只在距首端或末端 10,000 行以内使用 LIMIT/OFFSET，因此首页和末页始终可直达。极深中段的数字跳页返回明确 400；旧 `before`/`after` ULID 游标继续提供无 COUNT、无 OFFSET 的 keyset 深翻页。**
 
 Go template 只执行 `web/view/app.html`，输出 HTML 骨架、**初始为空的 `#app`** 挂载点和 inert `<script type="application/json" id="nanollm-data">` 初始 `PageData`。`login`、`calls`、`usage`、`detail` 四个 Preact entry 分别把数据**客户端渲染（CSR）**到空挂载点；服务端没有已渲染页面 markup 可供 hydrate。页面和复用视图位于 `web/src/pages/`、`web/src/components/`。普通导航得到 HTML，带 `Accept: application/json` 的请求得到同一份页面 JSON。由于 HTML 内嵌 `PageData`，其字节数随数据变化；某个 fixture 的 HTML 字节数不是通用大小上限。
 

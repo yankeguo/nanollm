@@ -90,7 +90,8 @@ func TestAdminCallsJSONIncludesCursorAwareDetailURLs(t *testing.T) {
 	first := get("/calls?model=fast&range=all")
 	require.Len(t, first.Calls.Rows, adminPageSize)
 	require.NotEmpty(t, first.Calls.Next)
-	second := get(first.Calls.Next)
+	filter := adminFilter{Range: "all", Model: "fast"}
+	second := get(callsCursorURL(filter, first.Calls.Rows[len(first.Calls.Rows)-1].ID, ""))
 	require.Len(t, second.Calls.Rows, 1)
 	require.Equal(t, testAdminCallULID(0), second.Calls.Rows[0].ID)
 	require.Equal(t, "/calls/"+testAdminCallULID(0)+"?before="+testAdminCallULID(1)+"&model=fast&range=all", second.Calls.Rows[0].DetailURL)
@@ -98,7 +99,7 @@ func TestAdminCallsJSONIncludesCursorAwareDetailURLs(t *testing.T) {
 	require.Equal(t, "/calls?after="+testAdminCallULID(0)+"&model=fast&range=all", second.Calls.Prev)
 }
 
-func TestAdminCallsHTMLContainsOnlyKeysetPaginationData(t *testing.T) {
+func TestAdminCallsHTMLContainsNumericPaginationData(t *testing.T) {
 	db := openCallLoggerTestDB(t)
 	req := httptest.NewRequest(http.MethodGet, "/calls", nil)
 	rec := httptest.NewRecorder()
@@ -117,9 +118,10 @@ func TestAdminCallsHTMLContainsOnlyKeysetPaginationData(t *testing.T) {
 		Calls map[string]json.RawMessage `json:"calls"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(rec.Body.String()[start:start+end]), &shape))
-	for _, legacy := range []string{"total", "page", "total_pages", "pages"} {
-		require.NotContains(t, shape.Calls, legacy)
+	for _, field := range []string{"total", "page", "total_pages", "page_size", "max_offset", "base_url"} {
+		require.Contains(t, shape.Calls, field)
 	}
+	require.NotContains(t, shape.Calls, "pages")
 }
 
 func TestAdminEntryAssetsResolveEmbeddedBuild(t *testing.T) {

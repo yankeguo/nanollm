@@ -25,6 +25,7 @@ describe("Calls states and keyboard interactions", () => {
   test("empty rows render guidance and shared structural classes", async () => {
     const initial = callsPage();
     initial.calls!.rows = [];
+    initial.calls = { ...initial.calls!, page: 1, total: 0, total_pages: 0 };
     await act(async () => render(<CallsPage initial={initial} />, container));
     expect(container.querySelector("[data-testid='empty-state']")?.textContent).toContain("No calls in this range");
     expect(container.textContent).toContain("Send an OpenAI- or Anthropic-compatible request");
@@ -72,8 +73,10 @@ describe("Calls states and keyboard interactions", () => {
 
   test("keyset loading keeps the focused pagination link mounted", async () => {
     const initial = callsPage();
+    initial.calls = { ...initial.calls!, page: 0, total: 0, total_pages: 0, page_size: 0, max_offset: 0 };
     initial.calls!.next = `/calls?before=${initial.calls!.rows[0]!.id}`;
     const updated = callsPage();
+    updated.calls = { ...updated.calls!, page: 0, total: 0, total_pages: 0, page_size: 0, max_offset: 0 };
     updated.calls!.prev = `/calls?after=${updated.calls!.rows[0]!.id}`;
     let release!: (response: Response) => void;
     const pending = new Promise<Response>((resolve) => { release = resolve; });

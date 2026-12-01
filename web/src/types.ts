@@ -78,6 +78,12 @@ export interface CallsData {
   rows: CallRow[];
   prev: string;
   next: string;
+  total: number;
+  total_pages: number;
+  page: number;
+  page_size: number;
+  max_offset: number;
+  base_url: string;
 }
 
 export interface CallMetadata extends Omit<CallRow, "has_detail" | "detail_url"> {

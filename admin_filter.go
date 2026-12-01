@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -294,4 +295,12 @@ func callsCursorURL(f adminFilter, before, after string) string {
 		return "/calls"
 	}
 	return "/calls?" + enc
+}
+
+// callsPageURL preserves the complete filter window while replacing cursor
+// navigation with a one-based numeric page.
+func callsPageURL(f adminFilter, page int64) string {
+	v := f.values("calls")
+	v.Set("page", strconv.FormatInt(page, 10))
+	return "/calls?" + v.Encode()
 }

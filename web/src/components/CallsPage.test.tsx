@@ -111,10 +111,15 @@ describe("Calls filters", () => {
     expect(reload).toHaveBeenCalledTimes(0);
   });
 
-  test("keyset pager shows the window notice and never offers totals or numeric jumps", async () => {
+  test("numbered pagers are centered above and below with ellipses and accessible current pages", async () => {
     const initial = callsPage();
-    initial.calls!.next = `/calls?before=${initial.calls!.rows[0]!.id}`;
-    const fetchMock = mock(async () => jsonResponse(callsPage()));
+    initial.calls = {
+      ...initial.calls!,
+      total: 1000, total_pages: 20, page: 6,
+      prev: "/calls?model=fast&page=5&range=30d", next: "/calls?model=fast&page=7&range=30d",
+      base_url: "/calls?model=fast&range=30d",
+    };
+    const fetchMock = mock(async (_input: RequestInfo | URL) => jsonResponse(callsPage()));
     const pushStateDescriptor = Object.getOwnPropertyDescriptor(window.history, "pushState");
     const pushState = mock(window.history.pushState.bind(window.history));
     Object.defineProperty(window.history, "pushState", { configurable: true, writable: true, value: pushState });
@@ -124,22 +129,31 @@ describe("Calls filters", () => {
         await tick();
       });
 
-      const previous = container.querySelector<HTMLAnchorElement>("a[aria-label='Previous page']")!;
-      expect(previous.getAttribute("aria-disabled")).toBe("true");
-      const disabledClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ctrlKey: true });
-      previous.dispatchEvent(disabledClick);
-      expect(disabledClick.defaultPrevented).toBe(true);
       expect(fetchMock).toHaveBeenCalledTimes(0);
       expect(pushState).toHaveBeenCalledTimes(0);
-
       expect(container.querySelector("h2")?.textContent).toContain("Calls");
-      expect(container.textContent).toContain("Only the current filter window is shown");
-      expect(container.textContent).toContain("page by page");
-      expect(container.textContent).not.toContain("Page 1 of");
-      expect(container.querySelectorAll("nav[aria-label='Calls pages'] a[aria-current='page']")).toHaveLength(0);
+      expect(container.textContent).toContain("1,000 calls in this filter window");
+      expect(container.querySelectorAll("nav[aria-label='Calls pages'] a[aria-current='page']")).toHaveLength(2);
       const pagers = container.querySelectorAll("nav[aria-label='Calls pages']");
       expect(pagers).toHaveLength(2);
-      pagers.forEach((pager) => expect(pager.querySelectorAll("a")).toHaveLength(2));
+      pagers.forEach((pager) => {
+        expect(pager.parentElement?.classList.contains("justify-center")).toBe(true);
+        expect(pager.querySelector("a[aria-label='First page']")).not.toBeNull();
+        expect(pager.querySelector("a[aria-label='Last page']")).not.toBeNull();
+        expect(pager.querySelector("a[aria-current='page']")?.textContent).toBe("6");
+        expect(pager.textContent).toContain("4");
+        expect(pager.textContent).toContain("8");
+        expect(pager.textContent).toContain("…");
+        expect(pager.querySelector("[aria-label='Page 6 of 20']")).not.toBeNull();
+      });
+      await act(async () => {
+        container.querySelector("a[aria-label='Page 7']")!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+        await tick();
+        await tick();
+      });
+      expect(fetchMock.mock.calls[0]?.[0]).toBe("/calls?model=fast&range=30d&page=7");
+      expect(window.location.search).toBe("?model=fast&range=30d&page=7");
+      expect(reload).toHaveBeenCalledTimes(0);
     } finally {
       if (pushStateDescriptor) Object.defineProperty(window.history, "pushState", pushStateDescriptor);
     }
@@ -163,6 +177,7 @@ describe("Calls filters", () => {
 
   test("cursor links preserve filters and popstate restores the prior cursor", async () => {
     const initial = callsPage();
+    initial.calls = { ...initial.calls!, page: 0, total: 0, total_pages: 0, page_size: 0, max_offset: 0 };
     initial.filter = { ...initial.filter!, model: "fast" };
     const before = initial.calls!.rows[0]!.id;
     initial.calls!.next = `/calls?before=${before}&model=fast`;

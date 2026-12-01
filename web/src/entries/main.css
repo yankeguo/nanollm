@@ -327,6 +327,9 @@ body {
   .page-btn {
     @apply inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-edge bg-surface px-3 text-sm font-medium text-fg-muted shadow-sm hover:border-edge-strong hover:bg-surface-raised hover:text-fg;
   }
+  .page-btn-current {
+    @apply border-accent bg-accent-soft text-fg;
+  }
   .page-btn-disabled {
     @apply pointer-events-none opacity-40;
   }

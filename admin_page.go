@@ -46,9 +46,15 @@ type adminFilterData struct {
 }
 
 type adminCallsData struct {
-	Rows []callListRow `json:"rows"`
-	Prev string        `json:"prev"`
-	Next string        `json:"next"`
+	Rows       []callListRow `json:"rows"`
+	Prev       string        `json:"prev"`
+	Next       string        `json:"next"`
+	Total      int64         `json:"total"`
+	TotalPages int64         `json:"total_pages"`
+	Page       int64         `json:"page"`
+	PageSize   int           `json:"page_size"`
+	MaxOffset  int64         `json:"max_offset"`
+	BaseURL    string        `json:"base_url"`
 }
 
 func newAdminPageData(kind, title, nav string, f adminFilter) adminPageData {

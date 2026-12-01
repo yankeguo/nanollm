@@ -4,14 +4,16 @@ import type { CallRow, CallsData } from "../types";
 import { formatMs, formatNum, formatSpeed, LocalTime, statusClass } from "../lib/format";
 import { TokenBar } from "./TokenBar";
 import { EmptyState, Skeleton } from "./States";
+import { numberedPageURL, paginationItems } from "../lib/pagination";
 
-function PageLink({ url, navigate, children, label }: { url: string; navigate: (url: string) => void; children: ComponentChildren; label?: string }) {
+function PageLink({ url, navigate, children, label, current = false }: { url: string; navigate: (url: string) => void; children: ComponentChildren; label?: string; current?: boolean }) {
   const disabled = !url;
   return (
     <a
-      class={`page-btn${disabled ? " page-btn-disabled" : ""}`}
+      class={`page-btn${disabled ? " page-btn-disabled" : ""}${current ? " page-btn-current" : ""}`}
       href={url || "#"}
       aria-label={label}
+      aria-current={current ? "page" : undefined}
       aria-disabled={disabled ? "true" : undefined}
       tabIndex={disabled ? -1 : undefined}
       onClick={(event) => {
@@ -30,12 +32,40 @@ function PageLink({ url, navigate, children, label }: { url: string; navigate: (
 }
 
 export function Pager({ calls, navigate }: { calls: CallsData; navigate: (url: string) => void }) {
-  if (!calls.prev && !calls.next) return null;
+  const numbered = calls.page > 0 && calls.total_pages > 0;
+  if (!numbered && !calls.prev && !calls.next) return null;
+  if (!numbered) {
+    return (
+      <div class="my-4 flex justify-center" data-testid="calls-pager">
+        <nav class="flex items-center justify-center gap-2" aria-label="Calls pages">
+          <PageLink url={calls.prev} navigate={navigate} label="Previous page"><span class="icon-[lucide--chevron-left]" /> Newer</PageLink>
+          <PageLink url={calls.next} navigate={navigate} label="Next page">Older <span class="icon-[lucide--chevron-right]" /></PageLink>
+        </nav>
+      </div>
+    );
+  }
+  const items = paginationItems(calls.page, calls.total_pages);
   return (
-    <div class="my-4 flex justify-end">
-      <nav class="flex gap-2" aria-label="Calls pages">
-        <PageLink url={calls.prev} navigate={navigate} label="Previous page"><span class="icon-[lucide--chevron-left]" /> Newer</PageLink>
-        <PageLink url={calls.next} navigate={navigate} label="Next page">Older <span class="icon-[lucide--chevron-right]" /></PageLink>
+    <div class="my-4 flex justify-center" data-testid="calls-pager">
+      <nav class="flex max-w-full items-center justify-center" aria-label="Calls pages">
+        <div class="hidden flex-wrap items-center justify-center gap-1.5 sm:flex">
+          <PageLink url={numberedPageURL(calls, 1)} navigate={navigate} label="First page"><span aria-hidden="true">«</span></PageLink>
+          <PageLink url={calls.prev} navigate={navigate} label="Previous page"><span aria-hidden="true">‹</span></PageLink>
+          {items.map((item, index) => item === "ellipsis" ? (
+            <span key={`ellipsis-${index}`} class="px-1.5 text-fg-subtle" aria-hidden="true">…</span>
+          ) : (
+            <PageLink key={item} url={numberedPageURL(calls, item)} navigate={navigate} label={`Page ${item}`} current={item === calls.page}>
+              <span class="min-w-5">{item}</span>
+            </PageLink>
+          ))}
+          <PageLink url={calls.next} navigate={navigate} label="Next page"><span aria-hidden="true">›</span></PageLink>
+          <PageLink url={numberedPageURL(calls, calls.total_pages)} navigate={navigate} label="Last page"><span aria-hidden="true">»</span></PageLink>
+        </div>
+        <div class="flex items-center justify-center gap-3 sm:hidden">
+          <PageLink url={calls.prev} navigate={navigate} label="Previous page"><span aria-hidden="true">‹</span></PageLink>
+          <span class="min-w-20 text-center text-sm text-fg-muted" aria-label={`Page ${calls.page} of ${calls.total_pages}`}>{calls.page} / {calls.total_pages}</span>
+          <PageLink url={calls.next} navigate={navigate} label="Next page"><span aria-hidden="true">›</span></PageLink>
+        </div>
       </nav>
     </div>
   );
@@ -158,7 +188,7 @@ export function CallsTable({ calls, navigate, loading = false }: { calls: CallsD
         </div>
         <div class="notice notice-info mt-4" role="note">
           <span class="icon-[lucide--info] mt-0.5 shrink-0" />
-          <span>Only the current filter window is shown. Navigate page by page with Previous (newer) and Next (older); total pages and numbered jumps are not available.</span>
+          <span>{calls.page > 0 ? `${calls.total.toLocaleString("en-US")} calls in this filter window. Numbered jumps are bounded near both ends; existing cursor links remain available for deep history.` : "Deep history uses efficient Newer / Older cursor navigation without a total-row count."}</span>
         </div>
         <Pager calls={calls} navigate={navigate} />
         {loading ? (
@@ -171,7 +201,7 @@ export function CallsTable({ calls, navigate, loading = false }: { calls: CallsD
         ) : filtered.length ? (
           <div class="tbl-scroll">
             <table class="tbl tbl-hover tnum min-w-[76rem]">
-              <caption class="sr-only">LLM calls in the current filter window and keyset page</caption>
+              <caption class="sr-only">LLM calls in the current filter window and {calls.page > 0 ? `page ${calls.page}` : "cursor page"}</caption>
               <thead><tr>
                 <th scope="col">Time / ID</th><th scope="col">Model</th><th scope="col">Provider</th><th scope="col">Mode</th><th scope="col">API key</th>
                 <th scope="col" class="text-center">Status</th><th scope="col" class="text-right">Input</th><th scope="col" class="text-right">Output</th>

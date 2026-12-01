@@ -71,6 +71,12 @@ export function callsPage(): PageData {
       rows: [{ ...testCall, has_detail: true, detail_url: `/calls/${testCall.id}` }],
       prev: "",
       next: "",
+      total: 1,
+      total_pages: 1,
+      page: 1,
+      page_size: 50,
+      max_offset: 10000,
+      base_url: "/calls",
     },
   };
 }
