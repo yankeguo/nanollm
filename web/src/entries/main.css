@@ -391,14 +391,13 @@ body {
   .plain-codebox {
     @apply break-normal whitespace-pre;
   }
-  .plain-virtual {
+  .plain-virtual,
+  .json-virtual {
     @apply break-normal whitespace-pre;
   }
-  .plain-line {
+  .plain-line,
+  .json-line {
     @apply h-6 w-max min-w-full leading-6 whitespace-pre;
-  }
-  .json-literal-long {
-    @apply block;
   }
   .json-key {
     @apply text-info;

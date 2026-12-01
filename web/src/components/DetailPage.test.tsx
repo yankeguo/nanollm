@@ -318,43 +318,41 @@ describe("detail interaction and information architecture", () => {
     }
   });
 
-  test("JsonView highlights tokens, folds native details, and renders strings without HTML injection", async () => {
+  test("JsonView highlights every token type without native folding or HTML injection", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     await act(async () => render(<JsonView text={'{"message":"<img src=x onerror=alert(1)>","count":2,"ok":true,"nothing":null}'} />, container));
     expect(container.querySelector(".codebox")).not.toBeNull();
-    expect(container.querySelector(".json-key")?.textContent).toBe('"message"');
+    expect(container.querySelector(".json-key")?.textContent).toBe('"message":');
     expect(container.querySelector(".json-string")?.textContent).toContain("<img src=x onerror=alert(1)>");
     expect(container.querySelector(".json-number")?.textContent).toBe("2");
     expect(container.querySelector(".json-boolean")?.textContent).toBe("true");
     expect(container.querySelector(".json-null")?.textContent).toBe("null");
     expect(container.querySelector("img")).toBeNull();
-    const details = container.querySelector<HTMLDetailsElement>("details.json-node")!;
-    expect(details.open).toBe(true);
-    const summary = details.querySelector("summary")!;
-    await act(async () => summary.click());
-    expect(details.open).toBe(false);
-    await act(async () => summary.click());
-    expect(details.open).toBe(true);
+    expect(container.querySelector("details")).toBeNull();
+    expect(container.querySelector("summary")).toBeNull();
+    // Negative control: restoring <details>/<summary> fails both assertions.
     await act(async () => render(null, container));
   });
 
-  test("large JSON uses bounded collection batches and lazy deep objects", async () => {
+  test("large JSON exposes every entry through bounded virtual rows instead of batches", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const raw = JSON.stringify({ items: Array.from({ length: 2000 }, (_, index) => ({ index, value: `payload-${index}` })) });
     await act(async () => render(<JsonView text={raw} />, container));
-    expect(container.querySelectorAll("details.json-node")).toHaveLength(102);
+    const viewport = container.querySelector<HTMLElement>("[data-testid='json-formatted']")!;
+    expect(container.querySelectorAll(".json-line").length).toBeLessThanOrEqual(40);
+    expect(Number(viewport.getAttribute("data-total-rows"))).toBeGreaterThan(8000);
     expect(container.textContent).not.toContain("payload-1999");
     expect(container.querySelector("button.copybtn")).not.toBeNull();
-    for (let i = 0; i < 19; i++) {
-      await act(async () => container.querySelector<HTMLButtonElement>("button:not(.copybtn)")!.click());
-    }
-    const nodes = container.querySelectorAll("details.json-node");
-    expect(nodes).toHaveLength(2002);
-    const last = nodes[nodes.length - 1] as HTMLDetailsElement;
-    await act(async () => last.querySelector("summary")!.click());
-    expect(last.textContent).toContain("payload-1999");
+    expect([...container.querySelectorAll("button")].some((button) => button.textContent?.includes("Show more"))).toBe(false);
+    await act(async () => {
+      viewport.scrollTop = (Number(viewport.getAttribute("data-total-rows")) - 1) * 24;
+      viewport.dispatchEvent(new Event("scroll", { bubbles: true }));
+    });
+    expect(container.textContent).toContain("payload-1999");
+    expect(container.querySelectorAll(".json-line").length).toBeLessThanOrEqual(40);
+    expect(container.querySelector("details")).toBeNull();
     await act(async () => render(null, container));
   });
 
@@ -464,10 +462,36 @@ describe("detail interaction and information architecture", () => {
     document.body.appendChild(container);
     await act(async () => render(<JsonView text={raw} />, container));
     expect(container.querySelector("[data-testid='json-view']")).not.toBeNull();
-    expect(container.querySelector(".json-string [data-testid='plain-text-content']")?.getAttribute("data-total-rows")).toBe("1537");
-    expect(container.textContent).toContain("VISIBLE-3MIB");
+    expect(container.querySelector("[data-testid='json-formatted']")?.getAttribute("data-total-rows")).toBe("1540");
+    expect(container.querySelectorAll(".json-line").length).toBeLessThanOrEqual(40);
+    expect(container.querySelector("details")).toBeNull();
     expect(container.querySelector("[data-testid='preview-truncation']")).toBeNull();
+    const viewport = container.querySelector<HTMLElement>("[data-testid='json-formatted']")!;
+    await act(async () => {
+      viewport.scrollTop = (Number(viewport.getAttribute("data-total-rows")) - 1) * 24;
+      viewport.dispatchEvent(new Event("scroll", { bubbles: true }));
+    });
+    expect(container.textContent).toContain("VISIBLE-3MIB");
     // Negative control: a 256 KiB limit would show the truncation UI instead.
+    await act(async () => render(null, container));
+  });
+
+  test("over-4 MiB invalid JSON expands as plain text after a failed structured parse", async () => {
+    const raw = `${"x".repeat(detailPreviewLimit + 16)}INVALID-TAIL`;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    await act(async () => render(<JsonView text={raw} />, container));
+    expect(container.querySelector("[data-testid='plain-text-content']")?.getAttribute("data-preview-complete")).toBe("false");
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes("Show full response"))!.click();
+    });
+    expect(container.querySelector("[data-testid='plain-text-content']")?.getAttribute("data-preview-complete")).toBe("true");
+    const viewport = container.querySelector<HTMLElement>("[data-testid='plain-text-content']")!;
+    await act(async () => {
+      viewport.scrollTop = (Number(viewport.getAttribute("data-total-rows")) - 1) * 24;
+      viewport.dispatchEvent(new Event("scroll", { bubbles: true }));
+    });
+    expect(container.textContent).toContain("INVALID-TAIL");
     await act(async () => render(null, container));
   });
 
@@ -493,8 +517,14 @@ describe("detail interaction and information architecture", () => {
         buttons.find((button) => button.textContent?.includes("Show full response"))!.click();
       });
       expect(container.querySelector("[data-testid='json-view']")).not.toBeNull();
+      expect(container.querySelector("details")).toBeNull();
+      expect(container.querySelector("[data-testid='json-formatted']")?.getAttribute("data-total-rows")).toBe("2564");
+      const viewport = container.querySelector<HTMLElement>("[data-testid='json-formatted']")!;
+      await act(async () => {
+        viewport.scrollTop = (Number(viewport.getAttribute("data-total-rows")) - 1) * 24;
+        viewport.dispatchEvent(new Event("scroll", { bubbles: true }));
+      });
       expect(container.textContent).toContain("COMPLETE-5MIB-TAIL");
-      expect(container.querySelector(".json-string [data-testid='plain-text-content']")?.getAttribute("data-total-rows")).toBe("2561");
     } finally {
       await act(async () => render(null, container));
       if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
