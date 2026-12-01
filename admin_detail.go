@@ -131,16 +131,16 @@ func (s *Server) loadAdminCallDetail(w http.ResponseWriter, r *http.Request) (ad
 		}
 	} else {
 		if call.RequestBytes > 0 {
-			detail.RequestURL, err = s.Store.DetailURL(r.Context(), call.S3Prefix+"/request.json")
+			detail.RequestURL, err = s.Store.DetailURL(r.Context(), call.S3Prefix+"/request.txt")
 			if err != nil {
-				writeAdminStoreError(w, r, call.S3Prefix+"/request.json", err)
+				writeAdminStoreError(w, r, call.S3Prefix+"/request.txt", err)
 				return detail, false
 			}
 		}
 		if call.ResponseBytes > 0 {
-			detail.ResponseURL, err = s.Store.DetailURL(r.Context(), call.S3Prefix+"/response.json")
+			detail.ResponseURL, err = s.Store.DetailURL(r.Context(), call.S3Prefix+"/response.txt")
 			if err != nil {
-				writeAdminStoreError(w, r, call.S3Prefix+"/response.json", err)
+				writeAdminStoreError(w, r, call.S3Prefix+"/response.txt", err)
 				return detail, false
 			}
 		}
@@ -177,8 +177,8 @@ func (s *Server) handleAdminDetailProxy(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "s3_missing: detail storage is not configured", http.StatusNotFound)
 		return
 	}
-	key := call.S3Prefix + "/" + kind + ".json"
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	key := call.S3Prefix + "/" + kind + ".txt"
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if r.Method == http.MethodHead {
 		// GET implicitly routes HEAD here. Authentication and index validation
 		// above still apply, but metadata discovery must not fetch/decompress.

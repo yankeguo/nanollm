@@ -46,8 +46,8 @@ export const testCall: CallMetadata = {
 export const testDetail: DetailData = {
   call: testCall,
   files: [],
-  request_url: "https://public.example.com/archive/calls/test/request.json?signature=test",
-  response_url: "https://public.example.com/archive/calls/test/response.json?signature=test",
+  request_url: "https://public.example.com/archive/calls/test/request.txt?signature=test",
+  response_url: "https://public.example.com/archive/calls/test/response.txt?signature=test",
   back_url: "/calls",
   direct: true,
   public_origin: "https://public.example.com",

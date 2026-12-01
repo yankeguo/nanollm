@@ -22,28 +22,30 @@ import (
 )
 
 type fakeCallDetailStore struct {
-	mu         sync.Mutex
-	objects    map[string][]byte
-	files      map[string][]byte
-	fileMimes  map[string]string
-	putJSONErr error
-	putErr     error
-	getErr     error
-	onPutJSON  func(key string)
-	getHook    func(key string) (io.ReadCloser, bool)
-	getKeys    []string
-	detailKeys []string
+	mu           sync.Mutex
+	objects      map[string][]byte
+	files        map[string][]byte
+	fileMimes    map[string]string
+	contentTypes map[string]string
+	putJSONErr   error
+	putErr       error
+	getErr       error
+	onPutJSON    func(key string)
+	getHook      func(key string) (io.ReadCloser, bool)
+	getKeys      []string
+	detailKeys   []string
 }
 
 func newFakeCallDetailStore() *fakeCallDetailStore {
 	return &fakeCallDetailStore{
-		objects:   make(map[string][]byte),
-		files:     make(map[string][]byte),
-		fileMimes: make(map[string]string),
+		objects:      make(map[string][]byte),
+		files:        make(map[string][]byte),
+		fileMimes:    make(map[string]string),
+		contentTypes: make(map[string]string),
 	}
 }
 
-func (s *fakeCallDetailStore) Put(_ context.Context, key, _ string, body io.Reader, _ int64) error {
+func (s *fakeCallDetailStore) Put(_ context.Context, key, contentType string, body io.Reader, _ int64) error {
 	if s.putErr != nil {
 		return s.putErr
 	}
@@ -53,6 +55,7 @@ func (s *fakeCallDetailStore) Put(_ context.Context, key, _ string, body io.Read
 	}
 	s.mu.Lock()
 	s.objects[key] = raw
+	s.contentTypes[key] = contentType
 	s.mu.Unlock()
 	return nil
 }
@@ -76,6 +79,23 @@ func (s *fakeCallDetailStore) PutJSONReader(_ context.Context, key string, body 
 	s.objects[key] = raw
 	s.mu.Unlock()
 	return int64(len(raw)), nil
+}
+
+func (s *fakeCallDetailStore) PutText(ctx context.Context, key string, body []byte) (int64, error) {
+	return s.PutTextReader(ctx, key, bytes.NewReader(body), int64(len(body)))
+}
+
+func (s *fakeCallDetailStore) PutTextReader(ctx context.Context, key string, body io.Reader, size int64) (int64, error) {
+	if s.onPutJSON != nil {
+		s.onPutJSON(key)
+	}
+	if s.putJSONErr != nil {
+		return 0, s.putJSONErr
+	}
+	if err := s.Put(ctx, key, "text/plain; charset=utf-8", body, size); err != nil {
+		return 0, err
+	}
+	return size, nil
 }
 
 func (s *fakeCallDetailStore) Get(_ context.Context, key string) (io.ReadCloser, error) {
@@ -165,7 +185,7 @@ func TestGormCallLoggerWritesSlimIndexAndS3Objects(t *testing.T) {
 	logger.now = func() time.Time { return now }
 	var firstCall LLMCallIndex
 	store.onPutJSON = func(key string) {
-		if strings.HasSuffix(key, "/request.json") {
+		if strings.HasSuffix(key, "/request.txt") {
 			// Negative control for the required ordering: the very first object
 			// write must observe an already committed slim index row.
 			require.NoError(t, db.Where("s3_prefix <> ''").First(&firstCall).Error)
@@ -191,12 +211,16 @@ func TestGormCallLoggerWritesSlimIndexAndS3Objects(t *testing.T) {
 	require.Empty(t, firstCall.Error)
 
 	store.mu.Lock()
-	requestObject := store.objects[firstCall.S3Prefix+"/request.json"]
+	requestObject := store.objects[firstCall.S3Prefix+"/request.txt"]
+	responseObject := store.objects[firstCall.S3Prefix+"/response.txt"]
 	metaObject := store.objects[firstCall.S3Prefix+"/meta.json"]
 	fileObject := store.files[sha]
 	store.mu.Unlock()
 	require.Contains(t, string(requestObject), filePlaceholder(sha))
 	require.NotContains(t, string(requestObject), b64)
+	require.Equal(t, response, responseObject)
+	require.Equal(t, "text/plain; charset=utf-8", store.contentTypes[firstCall.S3Prefix+"/request.txt"])
+	require.Equal(t, "text/plain; charset=utf-8", store.contentTypes[firstCall.S3Prefix+"/response.txt"])
 	rawPNG, _, _ := testPNG()
 	require.Equal(t, rawPNG, fileObject)
 	var meta callMeta
@@ -215,11 +239,57 @@ func TestGormCallLoggerWritesSlimIndexAndS3Objects(t *testing.T) {
 	store.mu.Unlock()
 }
 
+func TestGormCallLoggerStoresStreamingResponsesAsRawText(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		raw  string
+	}{
+		{responseModeSSE, "data: {\"text\":\"<hello>& \\\"world\\\"\"}\n\ndata: [DONE]\n\n"},
+		{responseModeNDJSON, "{\"message\":{\"content\":\"hello\"}}\n{\"done\":true}\n"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			db := openCallLoggerTestDB(t)
+			store := newFakeCallDetailStore()
+			logger := newGormCallLogger(db, store)
+			request := []byte(`{"model":"fast","stream":true}`)
+			logger.Record(CallRecord{
+				Model: "fast", ResponseMode: tc.mode, HTTPStatus: 200,
+				RequestJSON: request, ResponseJSON: []byte(tc.raw), ResponseSize: int64(len(tc.raw)),
+			})
+			var call LLMCallIndex
+			require.NoError(t, db.First(&call).Error)
+			require.Equal(t, request, store.objects[call.S3Prefix+"/request.txt"])
+			require.Equal(t, []byte(tc.raw), store.objects[call.S3Prefix+"/response.txt"])
+			require.NotContains(t, store.objects, call.S3Prefix+"/response.json")
+			require.Equal(t, "text/plain; charset=utf-8", store.contentTypes[call.S3Prefix+"/response.txt"])
+		})
+	}
+}
+
+func TestGormCallLoggerSkipsAttachmentRewriteForStreams(t *testing.T) {
+	db := openCallLoggerTestDB(t)
+	store := newFakeCallDetailStore()
+	logger := newGormCallLogger(db, store)
+	_, b64, _ := testPNG()
+	raw := []byte(`{"b64_json":"` + b64 + `","done":true}` + "\n")
+	logger.Record(CallRecord{
+		Model: "fast", ResponseMode: responseModeNDJSON, HTTPStatus: 200,
+		RequestJSON: []byte(`{"model":"fast"}`), ResponseJSON: raw, ResponseSize: int64(len(raw)),
+	})
+	var call LLMCallIndex
+	require.NoError(t, db.First(&call).Error)
+	require.Zero(t, call.FileCount)
+	require.Equal(t, raw, store.objects[call.S3Prefix+"/response.txt"], "single-line NDJSON must not be rewritten into an attachment placeholder")
+	require.NotContains(t, string(store.objects[call.S3Prefix+"/response.txt"]), filePlaceholderPrefix)
+	require.Contains(t, string(store.objects[call.S3Prefix+"/response.txt"]), b64)
+	require.Empty(t, store.files)
+}
+
 func TestGormCallLoggerS3FailureKeepsIndexAndOutcome(t *testing.T) {
 	db := openCallLoggerTestDB(t)
 	store := newFakeCallDetailStore()
 	store.putJSONErr = &s3OperationError{
-		op: "PutObject", key: "calls/test/request.json",
+		op: "PutObject", key: "calls/test/request.txt",
 		err: fmt.Errorf("simulated outage X-Amz-Signature=do-not-log secret=do-not-log"),
 	}
 	var logs bytes.Buffer
@@ -237,7 +307,7 @@ func TestGormCallLoggerS3FailureKeepsIndexAndOutcome(t *testing.T) {
 	require.True(t, call.S3Missing)
 	require.Empty(t, call.Error, "storage failure must not reclassify a successful upstream call")
 	require.Contains(t, logs.String(), "op=PutObject")
-	require.Contains(t, logs.String(), `key="calls/test/request.json"`)
+	require.Contains(t, logs.String(), `key="calls/test/request.txt"`)
 	require.Contains(t, logs.String(), "category=storage")
 	require.NotContains(t, logs.String(), "do-not-log")
 	require.NotContains(t, logs.String(), "X-Amz-Signature")
@@ -275,7 +345,7 @@ func TestAsyncCallLoggerReturnsBeforeS3AndCloseDrains(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	store.onPutJSON = func(key string) {
-		if strings.HasSuffix(key, "/request.json") {
+		if strings.HasSuffix(key, "/request.txt") {
 			once.Do(func() { close(entered) })
 			<-release
 		}
@@ -315,7 +385,7 @@ func TestAsyncCallLoggerReturnsBeforeS3AndCloseDrains(t *testing.T) {
 	var call LLMCallIndex
 	require.NoError(t, db.First(&call).Error)
 	require.False(t, call.S3Missing)
-	require.Contains(t, store.objects, call.S3Prefix+"/response.json")
+	require.Contains(t, store.objects, call.S3Prefix+"/response.txt")
 	require.Contains(t, store.objects, call.S3Prefix+"/meta.json")
 	logger.Close() // idempotent
 }
@@ -327,7 +397,7 @@ func TestAsyncCallLoggerBoundedQueueAppliesBackpressure(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	store.onPutJSON = func(key string) {
-		if strings.HasSuffix(key, "/request.json") {
+		if strings.HasSuffix(key, "/request.txt") {
 			once.Do(func() { close(entered) })
 			<-release
 		}

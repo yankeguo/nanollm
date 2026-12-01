@@ -388,6 +388,18 @@ body {
   .codebox {
     @apply m-0 max-h-[32rem] overflow-auto rounded-lg border border-edge bg-surface-inset p-4 pr-16 font-mono text-xs leading-6 break-words whitespace-pre-wrap text-fg-muted;
   }
+  .plain-codebox {
+    @apply break-normal whitespace-pre;
+  }
+  .plain-virtual {
+    @apply break-normal whitespace-pre;
+  }
+  .plain-line {
+    @apply h-6 w-max min-w-full leading-6 whitespace-pre;
+  }
+  .json-literal-long {
+    @apply block;
+  }
   .json-key {
     @apply text-info;
   }

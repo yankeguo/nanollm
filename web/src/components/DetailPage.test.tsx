@@ -6,7 +6,8 @@ import { DetailPage } from "../pages/DetailPage";
 import { CallFiles } from "./CallFiles";
 import { CopyButton } from "./CopyButton";
 import { JsonView } from "./JsonView";
-import { PlainTextView, plainTextPreviewLimit } from "./PlainTextView";
+import { PlainTextView, VirtualText } from "./PlainTextView";
+import { detailPreviewLimit } from "../lib/preview";
 import { fetchDetailBody } from "../lib/detail";
 import { pageData, jsonResponse, testCall, testDetail } from "../test/fixtures";
 
@@ -22,7 +23,7 @@ describe("detail direct object-storage bodies", () => {
   test("fetches public S3 directly and never asks the admin endpoint for a body", async () => {
     const fetchMock = mock(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('{"message":"from-s3"}', { status: 200 }));
     const result = await fetchDetailBody("request", testDetail, "/calls/01J4ZQ7K6N4W8F3R2T5Y8M9P0A", fetchMock as unknown as typeof fetch);
-    expect(result.text).toBe('{\n  "message": "from-s3"\n}');
+    expect(result.text).toBe('{"message":"from-s3"}');
     expect(result.retried).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(String(fetchMock.mock.calls[0]?.[0])).toStartWith("https://public.example.com/");
@@ -32,7 +33,7 @@ describe("detail direct object-storage bodies", () => {
 
   test("403 refreshes metadata and retries the replacement URL exactly once", async () => {
     const next = detailPage();
-    next.detail = { ...testDetail, request_url: "https://public.example.com/archive/calls/test/request.json?signature=fresh" };
+    next.detail = { ...testDetail, request_url: "https://public.example.com/archive/calls/test/request.txt?signature=fresh" };
     const fetchMock = mock(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes("signature=test")) return new Response("expired", { status: 403 });
@@ -42,7 +43,7 @@ describe("detail direct object-storage bodies", () => {
     });
     const result = await fetchDetailBody("request", testDetail, "/calls/01J4ZQ7K6N4W8F3R2T5Y8M9P0A", fetchMock as unknown as typeof fetch);
     expect(result.retried).toBe(true);
-    expect(result.text).toContain('"fresh": true');
+    expect(result.text).toContain('"fresh":true');
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(fetchMock.mock.calls.filter((call) => String(call[0]).startsWith("/calls/"))).toHaveLength(1);
   });
@@ -51,8 +52,8 @@ describe("detail direct object-storage bodies", () => {
     const next = detailPage();
     next.detail = {
       ...testDetail,
-      request_url: "https://public.example.com/archive/calls/test/request.json?signature=fresh",
-      response_url: "https://public.example.com/archive/calls/test/response.json?signature=fresh",
+      request_url: "https://public.example.com/archive/calls/test/request.txt?signature=fresh",
+      response_url: "https://public.example.com/archive/calls/test/response.txt?signature=fresh",
     };
     let metadataRequests = 0;
     let releaseMetadata!: (response: Response) => void;
@@ -82,7 +83,7 @@ describe("detail direct object-storage bodies", () => {
 
   test("metadata refresh failures are not cached and successful refreshes are only shared in flight", async () => {
     const next = detailPage();
-    next.detail = { ...testDetail, request_url: "https://public.example.com/archive/calls/test/request.json?signature=fresh" };
+    next.detail = { ...testDetail, request_url: "https://public.example.com/archive/calls/test/request.txt?signature=fresh" };
     let metadataRequests = 0;
     let failMetadata = true;
     const fetchMock = mock(async (input: RequestInfo | URL) => {
@@ -104,7 +105,7 @@ describe("detail direct object-storage bodies", () => {
 
   test("a second 403 is terminal instead of looping metadata refreshes", async () => {
     const next = detailPage();
-    next.detail = { ...testDetail, request_url: "https://public.example.com/archive/calls/test/request.json?signature=fresh" };
+    next.detail = { ...testDetail, request_url: "https://public.example.com/archive/calls/test/request.txt?signature=fresh" };
     const fetchMock = mock(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.startsWith("/calls/")) return jsonResponse(next);
@@ -198,7 +199,7 @@ describe("detail direct object-storage bodies", () => {
   });
 
   test("negative control: an internal presign host is rejected before fetch", async () => {
-    const internal = { ...testDetail, request_url: "http://internal.example.com:9000/bucket/request.json?signature=test" };
+    const internal = { ...testDetail, request_url: "http://internal.example.com:9000/bucket/request.txt?signature=test" };
     const fetchMock = mock(async () => new Response('{"must":"not load"}'));
     await expect(fetchDetailBody("request", internal, "/calls/id", fetchMock as unknown as typeof fetch)).rejects.toThrow("configured public origin");
     expect(fetchMock).toHaveBeenCalledTimes(0);
@@ -208,7 +209,7 @@ describe("detail direct object-storage bodies", () => {
     let releaseRequest!: (response: Response) => void;
     const pendingRequest = new Promise<Response>((resolve) => { releaseRequest = resolve; });
     const fetchMock = mock(async (input: RequestInfo | URL) => {
-      if (String(input).includes("request.json")) return pendingRequest;
+      if (String(input).includes("request.txt")) return pendingRequest;
       return new Response('{"response":"ready"}', { status: 200 });
     });
     const container = document.createElement("div");
@@ -338,21 +339,28 @@ describe("detail interaction and information architecture", () => {
     await act(async () => render(null, container));
   });
 
-  test("large JSON falls back to bounded text instead of creating an unbounded component tree", async () => {
+  test("large JSON uses bounded collection batches and lazy deep objects", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const raw = JSON.stringify({ items: Array.from({ length: 2000 }, (_, index) => ({ index, value: `payload-${index}` })) });
     await act(async () => render(<JsonView text={raw} />, container));
-    expect(container.querySelector("details.json-node")).toBeNull();
-    expect(container.querySelector(".codebox")?.textContent).toContain("payload-1999");
-    expect(container.querySelectorAll(".json-key")).toHaveLength(0);
+    expect(container.querySelectorAll("details.json-node")).toHaveLength(102);
+    expect(container.textContent).not.toContain("payload-1999");
     expect(container.querySelector("button.copybtn")).not.toBeNull();
+    for (let i = 0; i < 19; i++) {
+      await act(async () => container.querySelector<HTMLButtonElement>("button:not(.copybtn)")!.click());
+    }
+    const nodes = container.querySelectorAll("details.json-node");
+    expect(nodes).toHaveLength(2002);
+    const last = nodes[nodes.length - 1] as HTMLDetailsElement;
+    await act(async () => last.querySelector("summary")!.click());
+    expect(last.textContent).toContain("payload-1999");
     await act(async () => render(null, container));
   });
 
-  test("streaming responses are plain text while their requests remain structured JSON", async () => {
-    const detail = { ...testDetail, call: { ...testCall, response_mode: "sse" } };
-    const fetchMock = mock(async (input: RequestInfo | URL) => String(input).includes("request.json")
+  test("streaming responses are event blocks detected from content while requests remain structured JSON", async () => {
+    const detail = { ...testDetail, call: { ...testCall, response_mode: "json" } };
+    const fetchMock = mock(async (input: RequestInfo | URL) => String(input).includes("request.txt")
       ? new Response('{"model":"fast","stream":true,"messages":[]}')
       : new Response('data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n'));
     const container = document.createElement("div");
@@ -367,17 +375,18 @@ describe("detail interaction and information architecture", () => {
     const response = container.querySelector("section[aria-label='Response SSE stream']");
     expect(request?.querySelector("[data-testid='json-view']")).not.toBeNull();
     expect(request?.querySelector(".json-key")).not.toBeNull();
-    expect(response?.querySelector("[data-testid='plain-text-view']")).not.toBeNull();
-    expect(response?.querySelector("[data-testid='json-view']")).toBeNull();
-    expect(response?.querySelectorAll(".json-key, .json-string, .json-number")).toHaveLength(0);
-    expect(response?.textContent).toContain("data: [DONE]");
-    // Negative controls: routing every body through JsonView fails the missing
-    // plain-text assertion; downgrading requests fails the JSON key assertion.
+    expect(response?.querySelector("[data-testid='stream-view']")).not.toBeNull();
+    expect(response?.querySelectorAll("[data-testid='stream-event']")).toHaveLength(2);
+    expect(response?.querySelector("[data-testid='json-view']")).not.toBeNull();
+    expect(response?.querySelector("[data-testid='stream-done']")).not.toBeNull();
+    expect(response?.querySelector("[data-testid='stream-protocol']")?.textContent).toBe("OpenAI chat completions");
+    // Negative controls: routing every body through JsonView fails the event
+    // assertions; downgrading requests fails the request JSON key assertion.
     await act(async () => render(null, container));
   });
 
   test("non-streaming request and response keep JSON highlighting", async () => {
-    const fetchMock = mock(async (input: RequestInfo | URL) => String(input).includes("request.json")
+    const fetchMock = mock(async (input: RequestInfo | URL) => String(input).includes("request.txt")
       ? new Response('{"request":true}') : new Response('{"response":true}'));
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -393,21 +402,103 @@ describe("detail interaction and information architecture", () => {
     await act(async () => render(null, container));
   });
 
+  test("NDJSON and unknown text responses use their content-specific fallbacks", async () => {
+    for (const tc of [
+      { body: '{"message":{"content":"Hi"},"done":false}\n{"done":true}\n', label: "Response NDJSON stream", selector: "[data-testid='stream-view']" },
+      { body: "not JSON\nnot SSE\njust text", label: "Response plain text", selector: "[data-testid='plain-text-view']" },
+    ]) {
+      const detail = { ...testDetail, call: { ...testCall, response_mode: "sse" } };
+      const fetchMock = mock(async (input: RequestInfo | URL) => String(input).includes("request.txt")
+        ? new Response('{"request":true}') : new Response(tc.body));
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      await act(async () => render(<DetailPage initial={{ ...pageData("detail"), detail }} fetchImpl={fetchMock as unknown as typeof fetch} />, container));
+      await act(async () => { for (let i = 0; i < 20; i++) await tick(); });
+      const response = container.querySelector(`section[aria-label='${tc.label}']`);
+      expect(response?.querySelector(tc.selector)).not.toBeNull();
+      await act(async () => render(null, container));
+    }
+  });
+
   test("large plain text renders a bounded preview and expands without losing content", async () => {
     const tail = "COMPLETE-STREAM-TAIL";
-    const raw = "x".repeat(plainTextPreviewLimit + 128) + tail;
+    const raw = "x".repeat(detailPreviewLimit + 128) + tail;
     const container = document.createElement("div");
     document.body.appendChild(container);
     await act(async () => render(<PlainTextView text={raw} />, container));
-    expect(container.querySelector("code")?.textContent).toHaveLength(plainTextPreviewLimit);
+    let preview = container.querySelector<HTMLElement>("[data-testid='plain-text-content']")!;
+    expect(preview.getAttribute("data-preview-complete")).toBe("false");
+    expect(preview.getAttribute("data-total-rows")).toBe("2048");
+    expect(container.querySelectorAll(".plain-line").length).toBeLessThanOrEqual(40);
     expect(container.textContent).not.toContain(tail);
     expect(container.querySelector("button.copybtn")).not.toBeNull();
     await act(async () => container.querySelector<HTMLButtonElement>("button:not(.copybtn)")!.click());
-    expect(container.querySelector("code")?.textContent).toBe(raw);
+    preview = container.querySelector<HTMLElement>("[data-testid='plain-text-content']")!;
+    expect(preview.getAttribute("data-preview-complete")).toBe("true");
+    expect(Number(preview.getAttribute("data-total-rows"))).toBeGreaterThan(2048);
+    await act(async () => {
+      preview.scrollTop = (Number(preview.getAttribute("data-total-rows")) - 1) * 24;
+      preview.dispatchEvent(new Event("scroll", { bubbles: true }));
+    });
     expect(container.textContent).toContain(tail);
     await act(async () => container.querySelector<HTMLButtonElement>("button:not(.copybtn)")!.click());
-    expect(container.querySelector("code")?.textContent).toHaveLength(plainTextPreviewLimit);
+    expect(container.querySelector("[data-testid='plain-text-content']")?.getAttribute("data-preview-complete")).toBe("false");
+    expect(container.querySelector(".plain-line")?.getAttribute("data-row")).toBe("0");
     await act(async () => render(null, container));
+  });
+
+  test("virtual rows never split a surrogate pair across visible rows", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    await act(async () => render(<VirtualText text={`${"x".repeat(2047)}😀tail`} />, container));
+    const rows = container.querySelectorAll(".plain-line");
+    expect(rows[0]?.textContent).toBe("x".repeat(2047));
+    expect(rows[1]?.textContent).toBe("😀tail");
+    expect(container.textContent).not.toContain("�");
+    await act(async () => render(null, container));
+  });
+
+  test("3 MiB JSON is structured by default without a truncation notice", async () => {
+    const raw = JSON.stringify({ data: "x".repeat(3 * 1024 * 1024), tail: "VISIBLE-3MIB" });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    await act(async () => render(<JsonView text={raw} />, container));
+    expect(container.querySelector("[data-testid='json-view']")).not.toBeNull();
+    expect(container.querySelector(".json-string [data-testid='plain-text-content']")?.getAttribute("data-total-rows")).toBe("1537");
+    expect(container.textContent).toContain("VISIBLE-3MIB");
+    expect(container.querySelector("[data-testid='preview-truncation']")).toBeNull();
+    // Negative control: a 256 KiB limit would show the truncation UI instead.
+    await act(async () => render(null, container));
+  });
+
+  test("over-4 MiB JSON previews then expands and always copies the complete body", async () => {
+    const raw = JSON.stringify({ data: "x".repeat(5 * 1024 * 1024), tail: "COMPLETE-5MIB-TAIL" });
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = mock(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    try {
+      await act(async () => render(<JsonView text={raw} />, container));
+      expect(container.querySelector("[data-testid='plain-text-view']")).not.toBeNull();
+      expect(container.querySelector("[data-testid='preview-truncation']")?.textContent).toContain("4.00 MiB");
+      expect(container.textContent).not.toContain("COMPLETE-5MIB-TAIL");
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>("button.copybtn")!.click();
+        await tick();
+      });
+      expect(writeText).toHaveBeenCalledWith(raw);
+      await act(async () => {
+        const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>("button"));
+        buttons.find((button) => button.textContent?.includes("Show full response"))!.click();
+      });
+      expect(container.querySelector("[data-testid='json-view']")).not.toBeNull();
+      expect(container.textContent).toContain("COMPLETE-5MIB-TAIL");
+      expect(container.querySelector(".json-string [data-testid='plain-text-content']")?.getAttribute("data-total-rows")).toBe("2561");
+    } finally {
+      await act(async () => render(null, container));
+      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+    }
   });
 
   test("orders overview, request, response, then attachments and preserves the filtered cursor back URL", async () => {
@@ -461,6 +552,26 @@ describe("detail interaction and information architecture", () => {
     expect(request?.textContent).toContain("HTTP 500");
     expect(request?.querySelector(".error-card[role='alert']")).not.toBeNull();
     expect(container.querySelector("section[aria-label='Response JSON'] .empty")?.textContent).toContain("No response body");
+    await act(async () => render(null, container));
+  });
+
+  test("legacy JSON-only archives degrade to friendly unavailable panels without an error or blank page", async () => {
+    const fetchMock = mock(async () => new Response("not found", { status: 404 }));
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    await act(async () => {
+      render(<DetailPage initial={detailPage()} fetchImpl={fetchMock as unknown as typeof fetch} />, container);
+    });
+    await act(async () => {
+      for (let i = 0; i < 20; i++) await tick();
+    });
+    expect(container.querySelector("header")).not.toBeNull();
+    expect(container.querySelectorAll("[data-testid='detail-unavailable']")).toHaveLength(2);
+    expect(container.textContent).toContain("Stored request detail unavailable");
+    expect(container.textContent).toContain("Stored response detail unavailable");
+    expect(container.textContent).toContain("Historical .json detail objects");
+    expect(container.querySelector(".error-card")).toBeNull();
+    expect(container.querySelector("[data-testid='json-view']")).toBeNull();
     await act(async () => render(null, container));
   });
 

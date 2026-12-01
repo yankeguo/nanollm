@@ -1628,9 +1628,10 @@ func TestProxyPassesSSEBytesUnchanged(t *testing.T) {
 	require.Len(t, logger.calls, 1)
 	require.Equal(t, int64(3), logger.calls[0].InputTokens)
 	require.Equal(t, int64(1), logger.calls[0].OutputTokens)
+	require.Equal(t, upstream, logger.calls[0].ResponseJSON)
 }
 
-func TestProxyLogsCompactedSSEDeltas(t *testing.T) {
+func TestProxyLogsRawSSEDeltas(t *testing.T) {
 	upstream := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n" +
 		"data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n" +
 		"data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n" +
@@ -1655,12 +1656,13 @@ func TestProxyLogsCompactedSSEDeltas(t *testing.T) {
 	require.Equal(t, int64(3), logger.calls[0].InputTokens)
 	require.Equal(t, int64(2), logger.calls[0].OutputTokens)
 
-	var logged string
-	require.NoError(t, json.Unmarshal(logger.calls[0].ResponseJSON, &logged))
-	events := splitSSEEvents([]byte(logged))
-	require.Len(t, events, 3)
-	require.Equal(t, []string{"Hello"}, openaiDeltaStrings(t, events[0], "content"))
-	require.Contains(t, logged, "[DONE]")
+	logged := logger.calls[0].ResponseJSON
+	require.Equal(t, upstream, logged)
+	events := splitSSEEvents(logged)
+	require.Len(t, events, 4)
+	require.Equal(t, []string{"Hel"}, openaiDeltaStrings(t, events[0], "content"))
+	require.Equal(t, []string{"lo"}, openaiDeltaStrings(t, events[1], "content"))
+	require.Contains(t, string(logged), "[DONE]")
 }
 
 func TestProxyResponsesRewritesModelWithoutStreamOptions(t *testing.T) {
@@ -2086,10 +2088,8 @@ func TestProxyOllamaChatStream(t *testing.T) {
 	require.GreaterOrEqual(t, got.FirstTokenMs, int64(4))
 	require.Greater(t, got.OutputSpeed, float64(0))
 	require.Less(t, got.OutputSpeed, float64(5000))
-	// The transcript is stored as a JSON string, like SSE.
-	var transcript string
-	require.NoError(t, json.Unmarshal(got.ResponseJSON, &transcript))
-	require.Equal(t, string(upstream), transcript)
+	// The archive candidate retains the exact NDJSON transcript bytes.
+	require.Equal(t, upstream, got.ResponseJSON)
 }
 
 func TestProxyOllamaChatMissingProviders(t *testing.T) {

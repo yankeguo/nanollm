@@ -345,7 +345,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 		if !first.IsZero() {
 			rec.TTFBMs = max(1, first.Sub(sentAt).Milliseconds())
 		}
-		rec.ResponseJSON = encodeResponseBlob(body, sse)
+		rec.ResponseJSON = body
 		rec.ResponseSize = size
 		rec.Error = "upstream status " + resp.Status
 		p.logCall(rec)
@@ -374,12 +374,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 	var streamError bool
 	if sse {
 		fw := newFlushWriter(w)
-		logw := newSSELogWriter(buf)
-		usage, firstToken, completedAt, streamError, err = copySSE(io.MultiWriter(fw, logw), fw, bodyReader, keepalive)
-		logw.Flush()
+		usage, firstToken, completedAt, streamError, err = copySSE(io.MultiWriter(fw, buf), fw, bodyReader, keepalive)
 	} else if ndjson {
-		// NDJSON is copied raw (no coalescing, no keepalive comments); the log
-		// blob is the transcript wrapped as a JSON string, like SSE.
+		// NDJSON is copied raw with no keepalive comments, matching the archive.
 		fw := newFlushWriter(w)
 		usage, firstToken, completedAt, streamError, err = copyNDJSON(io.MultiWriter(fw, buf), bodyReader)
 	} else {
@@ -423,7 +420,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 	if buf.path != "" {
 		rec.ResponseFile = buf.path
 	} else {
-		rec.ResponseJSON = encodeResponseBlob(buf.Bytes(), sse || ndjson)
+		rec.ResponseJSON = buf.Bytes()
 	}
 	rec.InputTokens = usage.Input
 	rec.OutputTokens = usage.Output

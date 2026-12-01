@@ -4,6 +4,8 @@ import type { Fetch } from "../lib/data";
 import { fetchDetailBody } from "../lib/detail";
 import { JsonView } from "./JsonView";
 import { PlainTextView } from "./PlainTextView";
+import { StreamView } from "./StreamView";
+import { detectResponseKind } from "../lib/stream";
 
 export function DetailBody({
   kind,
@@ -44,8 +46,14 @@ export function DetailBody({
       controller.abort();
     };
   }, [kind, detail, pageURL, fetchImpl]);
-  const streaming = kind === "response" && (detail.call.response_mode === "sse" || detail.call.response_mode === "ndjson");
-  const title = kind === "request" ? "Request JSON" : streaming ? `Response ${detail.call.response_mode.toUpperCase()} stream` : "Response JSON";
+  const unavailable = Boolean(error && (error.includes("HTTP 404") || error.includes("s3_missing")));
+  const responseKind = kind === "response"
+    ? text ? detectResponseKind(text, detail.call.response_mode)
+      : detail.call.response_mode === "sse" || detail.call.response_mode === "ndjson" ? detail.call.response_mode : "json"
+    : "json";
+  const title = kind === "request" ? "Request JSON"
+    : responseKind === "sse" || responseKind === "ndjson" ? `Response ${responseKind.toUpperCase()} stream`
+      : responseKind === "json" ? "Response JSON" : "Response plain text";
   const icon = kind === "request" ? "icon-[lucide--arrow-up-right]" : "icon-[lucide--arrow-down-left]";
   return (
     <section class="card mb-6" aria-label={title}>
@@ -61,13 +69,22 @@ export function DetailBody({
             </div>
           </div>
         )}
-        {!loading && error && (
+        {!loading && unavailable && (
+          <div class="empty" data-testid="detail-unavailable">
+            <span class="empty-icon" aria-hidden="true"><span class="icon-[lucide--cloud-off]" /></span>
+            <p class="font-medium text-fg">Stored {kind} detail unavailable</p>
+            <p>The .txt object was not found. Historical .json detail objects are left in storage but are not read by this version.</p>
+          </div>
+        )}
+        {!loading && error && !unavailable && (
           <div class="error-card" role="alert">
             <span class="icon-[lucide--circle-alert] mt-0.5 text-lg" aria-hidden="true" />
             <div><h3 class="font-semibold">Unable to load {kind}</h3><p class="mt-1 break-words">{error}</p></div>
           </div>
         )}
-        {!loading && !error && text && (kind === "request" || !streaming ? <JsonView text={text} /> : <PlainTextView text={text} />)}
+        {!loading && !error && text && (kind === "request" || responseKind === "json"
+          ? <JsonView text={text} />
+          : responseKind === "text" ? <PlainTextView text={text} /> : <StreamView text={text} mode={responseKind} />)}
         {!loading && !error && !text && (
           <div class="empty">
             <span class="empty-icon" aria-hidden="true"><span class="icon-[lucide--file-x]" /></span>

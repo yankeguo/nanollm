@@ -1,6 +1,5 @@
 import type { DetailBodyResult, DetailData } from "../types";
 import { assertAdminResponse, fetchPage, type Fetch } from "./data";
-import { prettyJSON } from "./format";
 
 export function detailBodyURL(rawURL: string, detail: DetailData): string {
   if (!detail.direct) return rawURL;
@@ -102,6 +101,6 @@ export async function fetchDetailBody(
       continue;
     }
     if (!response.ok) throw new Error(`${kind} request failed: HTTP ${response.status}`);
-    return { text: prettyJSON(await response.text()), retried };
+    return { text: await response.text(), retried };
   }
 }

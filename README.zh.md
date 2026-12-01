@@ -230,7 +230,7 @@ nanollm 只改写顶层 `model`，并在 OpenAI Chat Completions / Completions �
 
 请求体可带一层 `Content-Encoding: gzip` / `x-gzip` / `zstd`；解码后改写模型，再以未压缩形式转发。编码或解码后的 64 MiB 上限均适用：超限 413，不支持或多层编码 415，压缩数据损坏 400。
 
-SSE 空闲期间会注入注释 keepalive，并移除该响应的 `Content-Length`；NDJSON 没有注释语法，因此不注入 keepalive，也不改变其 `Content-Length`。keepalive 不进入归档 transcript。日志中的连续同类文本/参数 delta 可合并，但客户端仍收到原始流。
+SSE 空闲期间会注入注释 keepalive，并移除该响应的 `Content-Length`；NDJSON 没有注释语法，因此不注入 keepalive，也不改变其 `Content-Length`。keepalive 不进入归档 transcript。`.txt` 归档保留上游原始流字节，不做 delta 合并或 JSON 字符串编码，客户端仍收到原始流。
 
 ### 5.3 故障转移边界
 
@@ -268,7 +268,7 @@ SSE 空闲期间会注入注释 keepalive，并移除该响应的 `Content-Lengt
 | `s3_prefix` | 本次调用相对对象前缀 `calls/yyyy/mm/dd/ULID`；仅索引模式为空 |
 | `s3_missing` | 任一 S3 详情写入步骤失败时置真；不参与上游 outcome 判定 |
 | `request_bytes` | 提取附件前、待归档 request JSON 的原始字节数，不是 gzip 后对象大小 |
-| `response_bytes` | 提取附件、JSON 字符串编码前的上游原始响应字节数，不是 gzip 后对象大小；可故障转移的 502/503/504 只计最多 **256 KiB** 的已读取/归档部分 |
+| `response_bytes` | 提取附件前的上游原始响应字节数，不是 gzip 后对象大小；可故障转移的 502/503/504 只计最多 **256 KiB** 的已读取/归档部分 |
 | `file_count` | 本次调用**已提取的附件描述符数量**，不是所有 inline payload 的数量，也不证明对象上传或 manifest 已完成；跳过提取或未提取到描述符时为 0 |
 
 Usage 和 Calls 的所有 SQL 查询都只读 `llm_call_index`。Usage outcome 仅由 `http_status` 和 `error` 得出，`s3_missing` 不会把成功上游调用改判为失败。
@@ -294,8 +294,8 @@ Usage 和 Calls 的所有 SQL 查询都只读 `llm_call_index`。Usage outcome �
 假设 `s3.prefix: nanollm`，UTC 时间为 2026-11-30 的一次调用布局如下；若 prefix 为空，去掉开头的 `nanollm/`：
 
 ```text
-nanollm/calls/2026/11/30/01J4ZQ7K6N4W8F3R2T5Y8M9P0A/request.json
-nanollm/calls/2026/11/30/01J4ZQ7K6N4W8F3R2T5Y8M9P0A/response.json
+nanollm/calls/2026/11/30/01J4ZQ7K6N4W8F3R2T5Y8M9P0A/request.txt
+nanollm/calls/2026/11/30/01J4ZQ7K6N4W8F3R2T5Y8M9P0A/response.txt
 nanollm/calls/2026/11/30/01J4ZQ7K6N4W8F3R2T5Y8M9P0A/meta.json
 nanollm/calls/2026/11/30/01J4ZQ7K6N4W8F3R2T5Y8M9P0A/files/000-<sha256>-attachment-00.png
 nanollm/files/<sha256>
@@ -304,8 +304,8 @@ nanollm/files/<sha256>
 通用格式：
 
 ```text
-<prefix>/calls/yyyy/mm/dd/ULID/request.json
-<prefix>/calls/yyyy/mm/dd/ULID/response.json
+<prefix>/calls/yyyy/mm/dd/ULID/request.txt
+<prefix>/calls/yyyy/mm/dd/ULID/response.txt
 <prefix>/calls/yyyy/mm/dd/ULID/meta.json
 <prefix>/calls/yyyy/mm/dd/ULID/files/{seq:03d}-{sha256}-{attachment-name}
 <prefix>/files/{sha256}
@@ -313,7 +313,7 @@ nanollm/files/<sha256>
 
 对象语义：
 
-- `request.json` / `response.json` 是用于管理端查看的归档 transcript；空 body 不写对应对象。SSE transcript 是带日志侧增量合并的 JSON 字符串；NDJSON transcript 是原样复制的 JSON 字符串，不做增量合并。
+- `request.txt` / `response.txt` 是 `text/plain; charset=utf-8` 的归档 transcript；空 body 不写对应对象。SSE/NDJSON 保留原始字节，不做 JSON 字符串编码或 delta 合并。历史 `request.json` / `response.json` 对象不再读取，对应详情面板显示友好的“不可用”提示；按用户决定不提供回填脚本。
 - 调用级 `files/{seq}-{sha}-{name}` 是 **JSON 描述符，不是附件字节**。描述符包含 `sha256`、`mime_type`、`size`、`name`、`key`、`file_key`。
 - **真实附件字节只在内容寻址的 `files/{sha256}` 保存一份**，跨调用按 SHA256 去重；调用级描述符引用它。系统不维护引用计数，也没有应用侧附件 GC。
 - `meta.json` 包含 slim `call` 和 `files` 描述符数组，最后写入，作为调用级 manifest/commit mark。之前任一步失败都可能留下部分对象。详情读取始终以该 manifest 为完整性边界，而不是以提示性的 `s3_missing` 标志为准。
@@ -322,7 +322,7 @@ nanollm/files/<sha256>
 
 ### 6.4 流式上传、gzip 与透穿保证
 
-request/response 等 JSON 通过 S3 `PutObject` 流式上传。未压缩 JSON 大小达到 `gzip_threshold` 时，通过流式 pipe 压缩并上传。大于 **16 MiB − 1 字节**的响应会从内存日志落入专用 `nanollm-spool` 临时目录中权限为 0600 的文件，再**完整流式上传，不截断正文**。例外是可触发故障转移的灾难性 **502/503/504** 响应：为了及时尝试下一个供应商，最多只读取并归档 **256 KiB** 上游错误正文；启动时会在归档 worker 启动前 best-effort 清扫该目录的崩溃残留，正常清理及清理失败都会记录日志，代理响应不受影响。SSE/NDJSON 文件通过流式编码保持 JSON 字符串格式；SSE 日志合并按固定字节预算 flush，pending 不会增长成完整 transcript。slim 索引同步提交后，对象归档由单 worker、64 个调用容量的有界队列执行；队列满时施加背压，优雅关闭会在在途请求结束后 drain 已接收任务。worker 在归档尝试结束后删除临时文件。大 JSON 的 usage 字段通过增量扫描从文件提取，不把整个响应读回内存。
+request/response 文本通过 S3 `PutObject` 流式上传。未压缩大小达到 `gzip_threshold` 时，通过流式 pipe 压缩并上传。大于 **16 MiB − 1 字节**的响应会从内存日志落入专用 `nanollm-spool` 临时目录中权限为 0600 的文件，再**完整流式上传，不截断正文**。例外是可触发故障转移的灾难性 **502/503/504** 响应：为了及时尝试下一个供应商，最多只读取并归档 **256 KiB** 上游错误正文；启动时会在归档 worker 启动前 best-effort 清扫该目录的崩溃残留，正常清理及清理失败都会记录日志，代理响应不受影响。SSE/NDJSON 原始字节直接流向文本对象，不经过 JSON 字符串转换。slim 索引同步提交后，对象归档由单 worker、64 个调用容量的有界队列执行；队列满时施加背压，优雅关闭会在在途请求结束后 drain 已接收任务。worker 在归档尝试结束后删除临时文件。大 JSON 的 usage 字段通过增量扫描从文件提取，不把整个响应读回内存。
 
 未知长度、不可 seek 的上传流会先通过临时文件测量，再携带 `Content-Length` 上传，以兼容 MinIO 等拒绝未知长度请求的 provider；该过程不把 body 整体读入内存，请求结束后删除文件。未知长度 JSON 也先测量再判断 gzip 阈值，小流不会被无条件压缩。
 
@@ -330,7 +330,7 @@ request/response 等 JSON 通过 S3 `PutObject` 流式上传。未压缩 JSON �
 
 - 默认阈值 **1 MiB（1048576 字节）**；
 - `0` **禁用 gzip**；
-- gzip 对象设置 `Content-Type: application/json` 和正确的 `Content-Encoding: gzip`；
+- request/response 的 gzip 对象设置 `Content-Type: text/plain; charset=utf-8` 和正确的 `Content-Encoding: gzip`；内部 `meta.json` 与附件描述符仍为 `application/json`；
 - 未压缩对象不会声明 gzip；
 - 内容寻址附件不走 JSON gzip 逻辑。检测/客户端提供的 MIME 会收敛到安全 inline 媒体白名单（指定图片/视频类型、`audio/*`、PDF）；其他所有类型（包括 SVG、HTML、text、未知媒体）统一存为 `application/octet-stream`，并设置 `Content-Disposition: attachment`。
 
@@ -364,11 +364,11 @@ request/response 等 JSON 通过 S3 `PutObject` 流式上传。未压缩 JSON �
 - 打开 `/calls/{id}` 时，服务端只读取小型 `meta.json` manifest。管理端 HTML 中的初始 JSON 和 `Accept: application/json` 响应都只包含 slim 元数据、附件描述符以及 request/response/附件 URL，**不包含 request/response 正文**。
 - manifest 不存在，或该记录没有可用详情存储时，返回 **404 `s3_missing`**；存储的 `meta.json` 大于管理端 **4 MiB** 读取上限时返回 **413 `stored object exceeds admin read limit`**；manifest JSON 损坏返回 **500 `invalid metadata`**；其他元数据读取或 URL 签名失败返回 **502 `object storage unavailable`**。
 - 默认 `s3.detail_proxy=false`：`request_url`、`response_url` 是 public/presign 对象存储 URL。浏览器分别获取 request 和 response，各自维护独立 loading/error 状态，跨域 fetch 使用 `credentials: "omit"`，不会携带管理端 Cookie；gzip 由浏览器按标准 HTTP 行为透明解压。
-- 某个正文直连 GET 返回 **403** 时，该正文会使用 `Accept: application/json` 重新请求 `/calls/{id}`，取得刷新后的元数据和 URL，并且**仅重试一次**；request/response 并发刷新共享同一个 in-flight 元数据请求，组件卸载会 abort 正文 fetch。持续的对象存储错误或 CORS 失败只显示在对应正文面板。
+- 某个正文直连 GET 返回 **403** 时，该正文会使用 `Accept: application/json` 重新请求 `/calls/{id}`，取得刷新后的元数据和 URL，并且**仅重试一次**；request/response 并发刷新共享同一个 in-flight 元数据请求，组件卸载会 abort 正文 fetch。持续的对象存储错误或 CORS 失败只显示在对应正文面板。前端始终结构化展示 request JSON，并独立按内容把 response 探测为 JSON、SSE 事件块、NDJSON 行或纯文本（`response_mode` 仅作提示）；畸形事件保留原始文本。预览统一采用 **4 MiB** 阈值，复制始终保留完整正文，超限可显式展开；JSON 默认展开两层、集合每批 100 项，超长字符串和纯文本使用虚拟行，流每批渲染 100 个事件，避免大正文一次生成巨额 DOM 或整段文字布局任务。
 - 附件不会被 JavaScript fetch 进内存：图片、视频、音频分别通过 `<img>`、`<video>`、`<audio>` 直链加载，其他文件使用 `<a download>` 下载直链。
 - `/files/{sha}` 是**登录后的 302 redirect**，跳转到同一类对象存储 URL；nanollm 不代理附件字节。浏览器最终能否读取还取决于对象存在性、URL 有效期和 bucket 策略。
 
-`S3_DETAIL_PROXY=true` 或 YAML `s3.detail_proxy: true` 是仅在无法配置浏览器 CORS 时使用的可选回退。启用后，正文 URL 改为 Cookie 认证的**根路径** `GET /calls/{id}/request` 和 `GET /calls/{id}/response`，不是 `/admin/api/...`。nanollm 读取并透明解压对象后流式返回，不缓冲整个正文，也没有整包预览缓冲或预览大小上限；这些路由上的对象缺失为 404，其他对象存储失败为 502。
+`S3_DETAIL_PROXY=true` 或 YAML `s3.detail_proxy: true` 是仅在无法配置浏览器 CORS 时使用的可选回退。启用后，正文 URL 改为 Cookie 认证的**根路径** `GET /calls/{id}/request` 和 `GET /calls/{id}/response`，不是 `/admin/api/...`。nanollm 读取并透明解压对象后以 `Content-Type: text/plain; charset=utf-8` 流式返回，不缓冲整个正文，也没有整包预览缓冲或预览大小上限；这些路由上的对象缺失为 404，其他对象存储失败为 502。
 
 代理**默认关闭**。启用后 request/response 正文会再次经过 nanollm，消耗服务器带宽和连接资源；能够配置 public endpoint 与 CORS 时，应优先使用默认的对象存储直连。
 
@@ -518,7 +518,7 @@ S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm
 ```
 
-此例附件 URL 为 `https://cdn.example.com/archive/nanollm/files/<sha256>`。其中 `nanollm/files/<sha256>` 是包含 `s3.prefix` 的 objectKey，应用不会追加 bucket 段。正文 URL 也按同一精确 base 规则指向 `nanollm/calls/.../request.json` 和 `response.json`。CDN 必须配置 origin 和 `/archive` 路径映射，使这些精确 URL 对应相同的 R2 对象。`S3_PUBLIC_READ=true` 表示不签名；CDN 需允许公开读取，同时可通过 authenticated origin access 访问私有 bucket。浏览器实际访问的 `https://cdn.example.com` 响应还必须允许管理端 origin 的 CORS，并保留 JSON/gzip 响应头，即使 R2 bucket 自身已配置 CORS 也不能省略这一步。
+此例附件 URL 为 `https://cdn.example.com/archive/nanollm/files/<sha256>`。其中 `nanollm/files/<sha256>` 是包含 `s3.prefix` 的 objectKey，应用不会追加 bucket 段。正文 URL 也按同一精确 base 规则指向 `nanollm/calls/.../request.txt` 和 `response.txt`。CDN 必须配置 origin 和 `/archive` 路径映射，使这些精确 URL 对应相同的 R2 对象。`S3_PUBLIC_READ=true` 表示不签名；CDN 需允许公开读取，同时可通过 authenticated origin access 访问私有 bucket。浏览器实际访问的 `https://cdn.example.com` 响应还必须允许管理端 origin 的 CORS，并保留 text/gzip 响应头，即使 R2 bucket 自身已配置 CORS 也不能省略这一步。
 
 腾讯 CDN 前置 COS 时，将 COS 的 S3 endpoint 设为 `S3_ENDPOINT`，沿用相同的 `S3_PUBLIC_BASE_URL` 和 `S3_PUBLIC_READ=true`。反之，如果 base 本身是接受 SigV4 的 S3 兼容端点，可设 `S3_PUBLIC_READ=false`，直接对精确 base+key URL 按配置 TTL 签名；仍不会添加 bucket，且签名后的 host/path 不能改写。
 

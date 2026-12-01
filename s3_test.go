@@ -511,6 +511,37 @@ func TestObjectStorePutJSONAndGet(t *testing.T) {
 	assert.Equal(t, body, got)
 }
 
+func TestObjectStorePutTextContentTypeWithAndWithoutGzip(t *testing.T) {
+	useTestSpoolDir(t)
+	backend := newTestS3Backend("test-bucket")
+	server := httptest.NewServer(backend)
+	defer server.Close()
+	cfg := testS3Config(server.URL)
+	cfg.GzipThreshold = 128
+	store, err := NewObjectStore(cfg)
+	require.NoError(t, err)
+
+	small := []byte("data: {\"ok\":true}\n\n")
+	_, err = store.PutText(context.Background(), "calls/1/response.txt", small)
+	require.NoError(t, err)
+	assert.Equal(t, small, backend.object(t, "calls/1/response.txt").body)
+	assert.Equal(t, "text/plain; charset=utf-8", backend.object(t, "calls/1/response.txt").contentType)
+	assert.Empty(t, backend.object(t, "calls/1/response.txt").contentEncoding)
+
+	large := bytes.Repeat([]byte("data: {\"text\":\"repeat\"}\n\n"), 20)
+	_, err = store.PutTextReader(context.Background(), "calls/2/response.txt", bytes.NewReader(large), int64(len(large)))
+	require.NoError(t, err)
+	object := backend.object(t, "calls/2/response.txt")
+	assert.Equal(t, "text/plain; charset=utf-8", object.contentType)
+	assert.Equal(t, "gzip", object.contentEncoding)
+	reader, err := store.Get(context.Background(), "calls/2/response.txt")
+	require.NoError(t, err)
+	got, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+	assert.Equal(t, large, got)
+}
+
 func TestObjectStorePutJSONBelowThreshold(t *testing.T) {
 	backend := newTestS3Backend("test-bucket")
 	server := httptest.NewServer(backend)

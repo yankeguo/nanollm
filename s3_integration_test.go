@@ -47,14 +47,20 @@ func TestRustFSRealEndToEnd(t *testing.T) {
 
 	t.Run("put get presign dedup and stream", func(t *testing.T) {
 		raw := bytes.Repeat([]byte(`{"message":"compressible detail"}`), 100)
-		_, err := store.PutJSON(ctx, "calls/check/response.json", raw)
+		_, err := store.PutText(ctx, "calls/check/response.txt", raw)
 		require.NoError(t, err)
-		reader, err := store.Get(ctx, "calls/check/response.json")
+		reader, err := store.Get(ctx, "calls/check/response.txt")
 		require.NoError(t, err)
 		got, err := io.ReadAll(reader)
 		require.NoError(t, err)
 		require.NoError(t, reader.Close())
 		require.Equal(t, raw, got)
+		info, err := s3Client.HeadObject(ctx, &awss3.HeadObjectInput{
+			Bucket: aws.String(bucket), Key: aws.String("integration/calls/check/response.txt"),
+		})
+		require.NoError(t, err)
+		require.Equal(t, "text/plain; charset=utf-8", aws.ToString(info.ContentType))
+		require.Equal(t, "gzip", aws.ToString(info.ContentEncoding))
 
 		png, _, sha := testPNG()
 		require.NoError(t, store.PutFile(ctx, sha, "image/png", bytes.NewReader(png), int64(len(png))))
@@ -67,7 +73,7 @@ func TestRustFSRealEndToEnd(t *testing.T) {
 		large := bytes.Repeat([]byte("streamed-large-body"), 8<<20/len("streamed-large-body")+1)
 		reader = io.NopCloser(io.LimitReader(bytes.NewReader(large), int64(len(large))))
 		require.NoError(t, store.Put(ctx, "calls/check/large.json", "application/json", reader, -1))
-		info, err := s3Client.HeadObject(ctx, &awss3.HeadObjectInput{
+		info, err = s3Client.HeadObject(ctx, &awss3.HeadObjectInput{
 			Bucket: aws.String(bucket),
 			Key:    aws.String("integration/calls/check/large.json"),
 		})
@@ -132,7 +138,7 @@ func TestRustFSRealEndToEnd(t *testing.T) {
 		require.Equal(t, 1, call.FileCount)
 		require.False(t, call.S3Missing)
 		require.Equal(t, callObjectPrefix(call.CreatedAt, call.ID), call.S3Prefix)
-		for _, suffix := range []string{"/request.json", "/response.json", "/meta.json"} {
+		for _, suffix := range []string{"/request.txt", "/response.txt", "/meta.json"} {
 			require.Equal(t, 1, countRustFSObjects(ctx, t, s3Client, bucket, "integration/"+call.S3Prefix+suffix))
 		}
 		require.Equal(t, 1, countRustFSObjects(ctx, t, s3Client, bucket, "integration/files/"+sha))
@@ -184,6 +190,40 @@ func TestRustFSRealEndToEnd(t *testing.T) {
 		png, _, _ := testPNG()
 		assertHTTPBody(t, page.Detail.Files[0].URL, http.StatusOK, png)
 	})
+
+	for _, tc := range []struct {
+		mode string
+		raw  string
+	}{
+		{mode: responseModeSSE, raw: "data: {\"choices\":[{\"delta\":{\"content\":\"raw sse\"}}]}\n\ndata: [DONE]\n\n"},
+		{mode: responseModeNDJSON, raw: "{\"message\":{\"content\":\"raw ndjson\"},\"done\":false}\n{\"done\":true}\n"},
+	} {
+		t.Run("real raw "+tc.mode+" text archive", func(t *testing.T) {
+			db := openCallLoggerTestDB(t)
+			logger := newGormCallLogger(db, store)
+			logger.Record(CallRecord{
+				Model: "fast", ResponseMode: tc.mode, HTTPStatus: http.StatusOK,
+				RequestJSON:  []byte(`{"model":"fast","stream":true}`),
+				ResponseJSON: []byte(tc.raw), ResponseSize: int64(len(tc.raw)),
+			})
+
+			var call LLMCallIndex
+			require.NoError(t, db.First(&call).Error)
+			require.Equal(t, tc.mode, call.ResponseMode)
+			reader, err := store.Get(ctx, call.S3Prefix+"/response.txt")
+			require.NoError(t, err)
+			archived, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			require.NoError(t, reader.Close())
+			require.Equal(t, tc.raw, string(archived), "archive must preserve every raw stream byte")
+			require.Equal(t, 0, countRustFSObjects(ctx, t, s3Client, bucket, "integration/"+call.S3Prefix+"/response.json"))
+			info, err := s3Client.HeadObject(ctx, &awss3.HeadObjectInput{
+				Bucket: aws.String(bucket), Key: aws.String("integration/" + call.S3Prefix + "/response.txt"),
+			})
+			require.NoError(t, err)
+			require.Equal(t, "text/plain; charset=utf-8", aws.ToString(info.ContentType))
+		})
+	}
 }
 
 func TestProxyRealS3OutageStillSucceeds(t *testing.T) {

@@ -95,7 +95,7 @@ func TestP3AdminDetailProxyHEADShortCircuitsAfterAuth(t *testing.T) {
 		h.ServeHTTP(rec, req)
 
 		require.Equal(t, http.StatusOK, rec.Code, kind)
-		require.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"), kind)
+		require.Equal(t, "text/plain; charset=utf-8", rec.Header().Get("Content-Type"), kind)
 		require.Empty(t, rec.Body.String(), kind)
 		store.mu.Lock()
 		require.Empty(t, store.getKeys, kind)

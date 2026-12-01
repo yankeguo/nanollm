@@ -270,10 +270,24 @@ func (o *ObjectStore) PutJSON(ctx context.Context, key string, body []byte) (sto
 	return o.PutJSONReader(ctx, key, bytes.NewReader(body), int64(len(body)))
 }
 
+// PutText stores a request/response body as plain text. The bytes are not JSON
+// encoded, parsed, or otherwise transformed before the shared gzip threshold.
+func (o *ObjectStore) PutText(ctx context.Context, key string, body []byte) (storedBytes int64, err error) {
+	return o.PutTextReader(ctx, key, bytes.NewReader(body), int64(len(body)))
+}
+
+func (o *ObjectStore) PutTextReader(ctx context.Context, key string, body io.Reader, size int64) (storedBytes int64, err error) {
+	return o.putDetailReader(ctx, key, "text/plain; charset=utf-8", body, size)
+}
+
 // PutJSONReader is the streaming form of PutJSON. size is the uncompressed
 // source size, or -1 when unknown. Neither the source nor the compressed stream
 // is buffered in full by the object store.
 func (o *ObjectStore) PutJSONReader(ctx context.Context, key string, body io.Reader, size int64) (storedBytes int64, err error) {
+	return o.putDetailReader(ctx, key, "application/json", body, size)
+}
+
+func (o *ObjectStore) putDetailReader(ctx context.Context, key, contentType string, body io.Reader, size int64) (storedBytes int64, err error) {
 	if o == nil {
 		return 0, errors.New("s3: object store is disabled")
 	}
@@ -294,7 +308,7 @@ func (o *ObjectStore) PutJSONReader(ctx context.Context, key string, body io.Rea
 	}
 	if o.gzipThreshold <= 0 || size < o.gzipThreshold {
 		counter := &s3CountingReader{reader: body}
-		if err := o.Put(ctx, key, "application/json", counter, size); err != nil {
+		if err := o.Put(ctx, key, contentType, counter, size); err != nil {
 			return 0, err
 		}
 		return counter.n, nil
@@ -324,7 +338,7 @@ func (o *ObjectStore) PutJSONReader(ctx context.Context, key string, body io.Rea
 		Bucket:          aws.String(o.bucket),
 		Key:             aws.String(objectKey),
 		Body:            reader,
-		ContentType:     aws.String("application/json"),
+		ContentType:     aws.String(contentType),
 		ContentEncoding: aws.String("gzip"),
 	}
 	putErr := o.put(ctx, input)

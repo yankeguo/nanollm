@@ -140,7 +140,7 @@ func TestCallLogSpoolReleaseLeavesWorkerOwnership(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
-func TestPutResponseFileStreamsSSEAsJSONString(t *testing.T) {
+func TestPutResponseFileStreamsRawSSEText(t *testing.T) {
 	db := openCallLoggerTestDB(t)
 	store := newFakeCallDetailStore()
 	logger := newGormCallLogger(db, store)
@@ -152,10 +152,9 @@ func TestPutResponseFileStreamsSSEAsJSONString(t *testing.T) {
 	require.NoError(t, file.Close())
 	call := LLMCallIndex{ID: "01J4ZQ7K6N4W8F3R2T5Y8M9P0A", S3Prefix: "calls/test"}
 	rec := CallRecord{ResponseMode: responseModeSSE, ResponseFile: file.Name(), ResponseSize: int64(len(raw))}
-	require.NoError(t, logger.putResponseFile(t.Context(), call.S3Prefix+"/response.json", rec))
-	expected, err := json.Marshal(string(raw))
-	require.NoError(t, err)
-	require.Equal(t, expected, store.objects[call.S3Prefix+"/response.json"])
+	require.NoError(t, logger.putResponseFile(t.Context(), call.S3Prefix+"/response.txt", rec))
+	require.Equal(t, raw, store.objects[call.S3Prefix+"/response.txt"])
+	require.Equal(t, "text/plain; charset=utf-8", store.contentTypes[call.S3Prefix+"/response.txt"])
 }
 
 func TestProxySSEResponseBytesUseRawUpstreamTranscript(t *testing.T) {
@@ -177,9 +176,7 @@ func TestProxySSEResponseBytesUseRawUpstreamTranscript(t *testing.T) {
 	require.Len(t, logger.calls, 1)
 	call := logger.calls[0]
 	require.Equal(t, int64(len(raw)), call.ResponseSize)
-	var archived string
-	require.NoError(t, json.Unmarshal(call.ResponseJSON, &archived))
-	require.Less(t, len(archived), len(raw), "logging-only coalescing must not reduce the raw byte count")
+	require.Equal(t, raw, string(call.ResponseJSON), "the archive candidate must retain every upstream byte")
 }
 
 func TestProxyLargeJSONResponseSpoolsWithoutTruncation(t *testing.T) {
@@ -210,5 +207,5 @@ func TestProxyLargeJSONResponseSpoolsWithoutTruncation(t *testing.T) {
 	require.Equal(t, int64(11), call.InputTokens)
 	require.Equal(t, int64(2), call.OutputTokens)
 	require.False(t, call.S3Missing)
-	require.Equal(t, response, store.objects[call.S3Prefix+"/response.json"])
+	require.Equal(t, response, store.objects[call.S3Prefix+"/response.txt"])
 }

@@ -92,6 +92,8 @@ type CallDetailStore interface {
 	Put(ctx context.Context, key, contentType string, body io.Reader, size int64) error
 	PutJSON(ctx context.Context, key string, body []byte) (storedBytes int64, err error)
 	PutJSONReader(ctx context.Context, key string, body io.Reader, size int64) (storedBytes int64, err error)
+	PutText(ctx context.Context, key string, body []byte) (storedBytes int64, err error)
+	PutTextReader(ctx context.Context, key string, body io.Reader, size int64) (storedBytes int64, err error)
 	Get(ctx context.Context, key string) (io.ReadCloser, error)
 	PutFile(ctx context.Context, sha, mime string, body io.Reader, size int64) error
 	FileURL(ctx context.Context, sha string) (string, error)
@@ -321,7 +323,10 @@ func (l *gormCallLogger) indexRecord(rec CallRecord) *callArchiveJob {
 	if retainableBlob(req) {
 		req, reqFiles = extractFiles(req)
 	}
-	if rec.ResponseFile == "" && retainableBlob(resp) {
+	// A single NDJSON line can itself be a complete JSON object. Never rewrite
+	// stream payloads into attachment placeholders: response.txt must retain the
+	// exact upstream transcript, unlike ordinary JSON response archives.
+	if rec.ResponseFile == "" && rec.ResponseMode != responseModeSSE && rec.ResponseMode != responseModeNDJSON && retainableBlob(resp) {
 		resp, respFiles = extractFiles(resp)
 	}
 	files := mergeExtracted(reqFiles, respFiles)
@@ -410,16 +415,16 @@ func (l *gormCallLogger) storeCall(ctx context.Context, call *LLMCallIndex, rec 
 		})
 	}
 	if len(req) > 0 {
-		if _, err := l.store.PutJSON(ctx, call.S3Prefix+"/request.json", req); err != nil {
+		if _, err := l.store.PutText(ctx, call.S3Prefix+"/request.txt", req); err != nil {
 			return err
 		}
 	}
 	if rec.ResponseFile != "" {
-		if err := l.putResponseFile(ctx, call.S3Prefix+"/response.json", rec); err != nil {
+		if err := l.putResponseFile(ctx, call.S3Prefix+"/response.txt", rec); err != nil {
 			return err
 		}
 	} else if len(resp) > 0 {
-		if _, err := l.store.PutJSON(ctx, call.S3Prefix+"/response.json", resp); err != nil {
+		if _, err := l.store.PutText(ctx, call.S3Prefix+"/response.txt", resp); err != nil {
 			return err
 		}
 	}
@@ -446,27 +451,12 @@ func (l *gormCallLogger) putResponseFile(ctx context.Context, key string, rec Ca
 	if err != nil {
 		return err
 	}
-	if rec.ResponseMode != responseModeSSE && rec.ResponseMode != responseModeNDJSON {
-		defer file.Close()
-		info, err := file.Stat()
-		if err != nil {
-			return err
-		}
-		_, err = l.store.PutJSONReader(ctx, key, file, info.Size())
-		return err
-	}
-	size, err := measureJSONString(file)
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil {
-		file.Close()
 		return err
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		file.Close()
-		return err
-	}
-	reader := newJSONStringReader(file)
-	defer reader.Close()
-	_, err = l.store.PutJSONReader(ctx, key, reader, size)
+	_, err = l.store.PutTextReader(ctx, key, file, info.Size())
 	return err
 }
 

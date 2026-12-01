@@ -35,8 +35,8 @@ func newAdminDetailTestServer(t *testing.T, proxy bool) (*Server, *fakeCallDetai
 	}}})
 	require.NoError(t, err)
 	store.objects[call.S3Prefix+"/meta.json"] = rawMeta
-	store.objects[call.S3Prefix+"/request.json"] = requestBody
-	store.objects[call.S3Prefix+"/response.json"] = responseBody
+	store.objects[call.S3Prefix+"/request.txt"] = requestBody
+	store.objects[call.S3Prefix+"/response.txt"] = responseBody
 	cfg := adminTestCfg()
 	cfg.S3.DetailProxy = proxy
 	return NewServer(cfg, nil, db, store), store, call, requestBody, responseBody
@@ -67,7 +67,7 @@ func TestAdminDetailJSONHasOnlyMetadataAndURLs(t *testing.T) {
 	require.NotContains(t, rec.Body.String(), "LARGE-RESPONSE-MARKER")
 	assertOnlyMetaRead(t, store, call)
 	store.mu.Lock()
-	require.Equal(t, []string{call.S3Prefix + "/request.json", call.S3Prefix + "/response.json"}, store.detailKeys)
+	require.Equal(t, []string{call.S3Prefix + "/request.txt", call.S3Prefix + "/response.txt"}, store.detailKeys)
 	store.mu.Unlock()
 	var page adminPageData
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
@@ -80,8 +80,8 @@ func TestAdminDetailJSONHasOnlyMetadataAndURLs(t *testing.T) {
 	require.Equal(t, "/calls?model=fast&page=2", detail.BackURL)
 	require.True(t, detail.Direct)
 	require.Equal(t, "https://public.example.com", detail.PublicOrigin)
-	require.Contains(t, detail.RequestURL, "/request.json")
-	require.Contains(t, detail.ResponseURL, "/response.json")
+	require.Contains(t, detail.RequestURL, "/request.txt")
+	require.Contains(t, detail.ResponseURL, "/response.txt")
 	require.Len(t, detail.Files, 1)
 	require.Equal(t, "image/png", detail.Files[0].MimeType)
 	require.Equal(t, "image", detail.Files[0].Kind)
@@ -101,7 +101,7 @@ func TestAdminDetailHTMLHasInertJSONButNoBodies(t *testing.T) {
 	require.NotContains(t, rec.Body.String(), "LARGE-RESPONSE-MARKER")
 	page := decodeAdminInitialJSON(t, rec.Body.String())
 	require.Equal(t, "detail", page.Page)
-	require.Contains(t, page.Detail.RequestURL, "/request.json")
+	require.Contains(t, page.Detail.RequestURL, "/request.txt")
 	assertOnlyMetaRead(t, store, call)
 }
 
@@ -150,7 +150,7 @@ func TestAdminDetailProxyDisabledEnabledAndStreaming(t *testing.T) {
 	store.mu.Unlock()
 
 	store.getHook = func(key string) (io.ReadCloser, bool) {
-		if key != call.S3Prefix+"/request.json" {
+		if key != call.S3Prefix+"/request.txt" {
 			return nil, false
 		}
 		return io.NopCloser(io.LimitReader(endlessTestReader{}, maxRequestBody+123)), true
@@ -163,7 +163,7 @@ func TestAdminDetailProxyDisabledEnabledAndStreaming(t *testing.T) {
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	require.Equal(t, "application/json; charset=utf-8", resp.Header.Get("Content-Type"))
+	require.Equal(t, "text/plain; charset=utf-8", resp.Header.Get("Content-Type"))
 	n, err := io.Copy(io.Discard, resp.Body)
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
@@ -178,6 +178,7 @@ func TestAdminDetailProxyDisabledEnabledAndStreaming(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "text/plain; charset=utf-8", resp.Header.Get("Content-Type"))
 	require.Equal(t, responseBody, gotResponse)
 
 	store.mu.Lock()
@@ -194,6 +195,24 @@ func TestAdminDetailProxyDisabledEnabledAndStreaming(t *testing.T) {
 	require.Equal(t, http.StatusFound, resp.StatusCode)
 	store.mu.Lock()
 	require.Empty(t, store.getKeys)
+	store.mu.Unlock()
+}
+
+func TestAdminDetailDoesNotReadLegacyJSONObjects(t *testing.T) {
+	s, store, call, requestBody, responseBody := newAdminDetailTestServer(t, true)
+	store.objects[call.S3Prefix+"/request.json"] = requestBody
+	store.objects[call.S3Prefix+"/response.json"] = responseBody
+	delete(store.objects, call.S3Prefix+"/request.txt")
+	delete(store.objects, call.S3Prefix+"/response.txt")
+
+	req := httptest.NewRequest(http.MethodGet, "/calls/"+call.ID+"/response", nil)
+	req.SetPathValue("id", call.ID)
+	rec := httptest.NewRecorder()
+	s.handleAdminDetailProxy(rec, req, "response")
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	require.Contains(t, rec.Body.String(), "s3_missing")
+	store.mu.Lock()
+	require.Equal(t, []string{call.S3Prefix + "/response.txt"}, store.getKeys)
 	store.mu.Unlock()
 }
 

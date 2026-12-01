@@ -136,7 +136,7 @@ func TestDocumentationContracts(t *testing.T) {
 				"README.zh.md": {
 					"灾难性 **502/503/504** 响应",
 					"最多只读取并归档 **256 KiB**",
-					"`response_bytes` | 提取附件、JSON 字符串编码前的上游原始响应字节数",
+					"`response_bytes` | 提取附件前的上游原始响应字节数",
 					"只计最多 **256 KiB** 的已读取/归档部分",
 				},
 				"AGENTS.md": {"whose `response_bytes` counts only that capped portion"},
