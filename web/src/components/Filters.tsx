@@ -173,11 +173,9 @@ export function WindowFilter({ filter, onNavigate }: { filter: FilterData; onNav
       tz_explicit: true,
     }));
   };
-  const activeCount = [filter.model, filter.provider, filter.api_key, filter.outcome].filter(Boolean).length + (filter.range !== defaultRange ? 1 : 0);
-
   return (
     <div class={`window-filter relative flex w-full flex-col items-stretch gap-3 sm:w-auto sm:items-end ${range === "custom" ? rangeError ? "sm:mb-32" : "sm:mb-[4.5rem]" : ""}`}>
-      <div class="flex flex-wrap items-center gap-2 sm:justify-end">
+      <div class="flex flex-wrap items-center gap-2 sm:justify-end" data-testid="window-filter-controls">
         <span class="mr-1 inline-flex items-center gap-1.5 text-xs font-semibold text-fg-muted"><span class="icon-[lucide--calendar-range] text-fg-subtle" aria-hidden="true" /> Window</span>
         <div class="inline-flex items-center gap-1 rounded-lg border border-edge bg-surface-inset p-1 shadow-sm" role="radiogroup" aria-label="Time range">
           {filter.range_options.map((option, index) => {
@@ -200,8 +198,6 @@ export function WindowFilter({ filter, onNavigate }: { filter: FilterData; onNav
             );
           })}
         </div>
-        {activeCount > 0 && <span class="filter-chip">{activeCount} active</span>}
-        {activeCount > 0 && <button type="button" class="btn btn-sm btn-ghost" onClick={() => onNavigate(filter.action)}><span class="icon-[lucide--rotate-ccw]" /> Reset</button>}
       </div>
       {range === "custom" && (
         <form class="rangefilter custombits flex flex-wrap items-center gap-2 rounded-xl border border-edge bg-surface p-3 shadow-sm sm:absolute sm:right-0 sm:top-full sm:z-10 sm:mt-3 sm:w-max sm:justify-end" aria-label="Custom time range" onSubmit={applyCustom}>
@@ -221,14 +217,25 @@ export function WindowFilter({ filter, onNavigate }: { filter: FilterData; onNav
 
 export function Filters({ filter, onNavigate }: { filter: FilterData; onNavigate: (url: string) => void }) {
   const dimension = (name: Dimension, value: string) => onNavigate(filterURL(filter, { [name]: value }));
+  const activeCount = [filter.model, filter.provider, filter.api_key, filter.outcome].filter(Boolean).length + (filter.range !== defaultRange ? 1 : 0);
   return (
     <section class="card mb-6 overflow-hidden" aria-label="Dashboard filters">
-      <form class="dim-filter flex flex-wrap items-end gap-3 px-4 py-4" onSubmit={(e) => e.preventDefault()}>
-        <span class="mb-2 mr-1 inline-flex items-center gap-2 text-xs font-semibold text-fg-muted"><span class="icon-[lucide--sliders-horizontal] text-fg-subtle" /> Dimensions</span>
-        <DimensionSelect label="Model" name="model" value={filter.model} options={filter.model_options} onChange={dimension} />
-        <DimensionSelect label="Provider" name="provider" value={filter.provider} options={filter.provider_options} onChange={dimension} />
-        <DimensionSelect label="API key" name="api_key" value={filter.api_key} options={filter.key_options} onChange={dimension} />
-        <DimensionSelect label="Outcome" name="outcome" value={filter.outcome} options={[]} onChange={dimension} />
+      <form class="dim-filter px-4 py-4" onSubmit={(e) => e.preventDefault()}>
+        <div class="mb-3 flex min-h-8 flex-wrap items-center justify-between gap-2">
+          <span class="mr-1 inline-flex items-center gap-2 text-xs font-semibold text-fg-muted"><span class="icon-[lucide--sliders-horizontal] text-fg-subtle" /> Dimensions</span>
+          {activeCount > 0 && (
+            <div class="flex items-center gap-2" data-testid="filter-status">
+              <span class="filter-chip">{activeCount} active</span>
+              <button type="button" class="btn btn-sm btn-ghost" onClick={() => onNavigate(filter.action)}><span class="icon-[lucide--rotate-ccw]" /> Reset</button>
+            </div>
+          )}
+        </div>
+        <div class="flex flex-wrap items-end gap-3">
+          <DimensionSelect label="Model" name="model" value={filter.model} options={filter.model_options} onChange={dimension} />
+          <DimensionSelect label="Provider" name="provider" value={filter.provider} options={filter.provider_options} onChange={dimension} />
+          <DimensionSelect label="API key" name="api_key" value={filter.api_key} options={filter.key_options} onChange={dimension} />
+          <DimensionSelect label="Outcome" name="outcome" value={filter.outcome} options={[]} onChange={dimension} />
+        </div>
       </form>
     </section>
   );

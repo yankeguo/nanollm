@@ -7,12 +7,12 @@ export function TokenBar({ input, cache, output }: { input: number; cache: numbe
   if (output === undefined) {
     const label = `${formatNum(safeCache)} of ${formatNum(safeInput)} input tokens cached (${percent}%)`;
     return (
-      <>
+      <div class="flex flex-col items-end gap-0">
         <div class="inbar" role="img" aria-label={label} title={label}>
           {safeCache > 0 && <i style={{ width: `${percent}%` }} />}
         </div>
         <div class="sub">{formatNum(cache)} cached · {percent}%</div>
-      </>
+      </div>
     );
   }
   const safeOutput = Math.max(0, output);

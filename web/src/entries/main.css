@@ -332,13 +332,13 @@ body {
   }
 
   .inbar {
-    @apply mt-1.5 flex h-2 w-24 overflow-hidden rounded-full bg-surface-inset;
+    @apply mt-1.5 flex h-2 w-24 overflow-hidden rounded-full bg-edge-strong;
   }
   .inbar i {
     @apply block h-full bg-violet;
   }
   .tokenbar {
-    @apply flex h-3 w-full min-w-32 gap-px overflow-hidden rounded-full bg-surface-inset;
+    @apply flex h-3 w-full min-w-32 gap-px overflow-hidden rounded-full bg-edge-strong;
   }
   .tokenbar-cache {
     @apply h-full bg-violet;

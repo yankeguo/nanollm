@@ -91,6 +91,7 @@ describe("Usage client navigation", () => {
       await tick();
     });
 
+    const baselineWindow = container.querySelector(".window-filter")!.outerHTML;
     const select = container.querySelector<HTMLSelectElement>("select[aria-label='Model filter']")!;
     await act(async () => {
       select.value = "fast";
@@ -105,5 +106,9 @@ describe("Usage client navigation", () => {
     expect(window.location.pathname + window.location.search).toBe(url);
     expect(fetchMock.mock.calls[0]?.[0]).toBe(url);
     expect(container.querySelector<HTMLSelectElement>("select[aria-label='Model filter']")?.value).toBe("fast");
+    expect(container.querySelector(".filter-chip")?.textContent).toBe("1 active");
+    expect(container.querySelector(".window-filter")!.outerHTML).toBe(baselineWindow);
+    expect(container.querySelector(".window-filter")!.querySelector(".filter-chip")).toBeNull();
+    expect(container.querySelector("section[aria-label='Dashboard filters']")!.querySelector("[data-testid='filter-status']")).not.toBeNull();
   });
 });

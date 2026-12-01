@@ -85,7 +85,7 @@ function Row({ row, selected, rowRef, onFocus }: { row: CallRow; selected: boole
       <td><span class="font-mono text-xs text-fg-muted">{row.response_mode || "none"}</span></td>
       <td><div class="max-w-28 truncate text-fg-muted" title={row.api_key_name}>{row.api_key_name}</div></td>
       <td class="text-center"><Status row={row} />{row.s3_missing && <span class="ml-1 inline-flex text-warning" title="Some detail objects are missing" aria-label="Some detail objects are missing"><span class="icon-[lucide--cloud-off]" /></span>}</td>
-      <td class="text-right">{formatNum(row.input_tokens)}<span class="icon-[lucide--arrow-down] dir" aria-hidden="true" /><TokenBar input={row.input_tokens} cache={row.cache_tokens} /></td>
+      <td class="text-right"><div class="flex justify-end"><span class="inline-flex items-center" data-testid="input-token-value">{formatNum(row.input_tokens)}<span class="icon-[lucide--arrow-down] dir" aria-hidden="true" /></span></div><TokenBar input={row.input_tokens} cache={row.cache_tokens} /></td>
       <td class="text-right"><span class="icon-[lucide--arrow-up] dir" aria-hidden="true" />{formatNum(row.output_tokens)}</td>
       <td class="text-right text-fg-muted">{formatMs(row.ttfb_ms)}</td>
       <td class="text-right text-fg-muted">{formatMs(row.first_token_ms)}</td>

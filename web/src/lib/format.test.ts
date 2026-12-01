@@ -142,6 +142,24 @@ describe("TokenBar", () => {
     });
   }
 
+  test("compact bar owns right alignment while the full bar keeps its left-aligned detail layout", () => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    render(TokenBar({ input: 100, cache: 62 }), container);
+    const bar = container.querySelector(".inbar");
+    const compact = bar?.parentElement;
+    expect(compact?.classList.contains("flex")).toBe(true);
+    expect(compact?.classList.contains("flex-col")).toBe(true);
+    expect(compact?.classList.contains("items-end")).toBe(true);
+    expect(compact?.querySelector(":scope > .sub")).not.toBeNull();
+
+    render(TokenBar({ input: 100, cache: 62, output: 38 }), container);
+    const full = container.querySelector(".tokenbar")?.parentElement;
+    expect(full?.classList.contains("mt-3")).toBe(true);
+    expect(full?.classList.contains("items-end")).toBe(false);
+    expect(full?.querySelector("ul[aria-label='Token breakdown']")?.classList.contains("justify-end")).toBe(false);
+  });
+
   test("full bar preserves total-normalized widths and shows input/output percentages", () => {
     container = document.createElement("div");
     document.body.appendChild(container);

@@ -42,6 +42,10 @@ describe("Calls filters", () => {
     expect(heading.querySelector("[role='radiogroup'][aria-label='Time range']")).not.toBeNull();
     expect(container.querySelector("section[aria-label='Dashboard filters'] [role='radiogroup']")).toBeNull();
     expect(container.querySelector("select[name='range']")).toBeNull();
+    const inputValue = container.querySelector("[data-testid='input-token-value']");
+    expect(inputValue?.classList.contains("inline-flex")).toBe(true);
+    expect(inputValue?.parentElement?.classList.contains("flex")).toBe(true);
+    expect(inputValue?.parentElement?.classList.contains("justify-end")).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(0);
   });
 
@@ -54,6 +58,7 @@ describe("Calls filters", () => {
       render(<CallsPage initial={initial} fetchImpl={fetchMock as unknown as typeof fetch} />, container);
       await tick();
     });
+    const baselineWindow = container.querySelector(".window-filter")!.outerHTML;
     const select = container.querySelector<HTMLSelectElement>("select[aria-label='Model filter']");
     expect(select).not.toBeNull();
     await act(async () => {
@@ -68,6 +73,10 @@ describe("Calls filters", () => {
     expect(window.location.pathname + window.location.search).toBe("/calls?model=fast");
     expect(reload).toHaveBeenCalledTimes(0);
     expect(container.querySelector("select[aria-label='Model filter']")?.getAttribute("class")).toContain("input-active");
+    expect(container.querySelector(".filter-chip")?.textContent).toBe("1 active");
+    expect(container.querySelector(".window-filter")!.outerHTML).toBe(baselineWindow);
+    expect(container.querySelector(".window-filter")!.querySelector(".filter-chip")).toBeNull();
+    expect(container.querySelector("section[aria-label='Dashboard filters']")!.querySelector("[data-testid='filter-status']")).not.toBeNull();
   });
 
   test("popstate restores the previous query through fetch instead of reload", async () => {

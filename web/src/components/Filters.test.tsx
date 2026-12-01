@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { render } from "preact";
 import { act } from "preact/test-utils";
 import { testFilter } from "../test/fixtures";
-import { WindowFilter, filterURL } from "./Filters";
+import { Filters, WindowFilter, filterURL } from "./Filters";
 
 describe("filterURL timezone round trips", () => {
   test("switching from custom to a preset keeps the explicit non-UTC zone and drops custom endpoints", () => {
@@ -92,9 +92,9 @@ describe("WindowFilter segmented control", () => {
     container.remove();
   });
 
-  const mount = async (navigate: (url: string) => void, range = "7d", action: "/usage" | "/calls" = "/usage") => {
-    const filter = { ...testFilter, action, range, range_options: ["all", "24h", "7d", "30d", "90d", "custom"] };
-    await act(async () => render(<WindowFilter filter={filter} onNavigate={navigate} />, container));
+  const mount = async (navigate: (url: string) => void, range = "7d", action: "/usage" | "/calls" = "/usage", patch: Partial<typeof testFilter> = {}) => {
+    const filter = { ...testFilter, ...patch, action, range, range_options: ["all", "24h", "7d", "30d", "90d", "custom"] };
+    await act(async () => render(<><WindowFilter filter={filter} onNavigate={navigate} /><Filters filter={filter} onNavigate={navigate} /></>, container));
   };
 
   test("the shared 7d default has no active count or Reset button on either page", async () => {
@@ -107,6 +107,32 @@ describe("WindowFilter segmented control", () => {
     await mount(navigate, "30d", "/calls");
     expect(container.querySelector(".filter-chip")?.textContent).toBe("1 active");
     expect(Array.from(container.querySelectorAll("button")).some((button) => button.textContent?.includes("Reset"))).toBe(true);
+  });
+
+  test("keeps active status in Dimensions without changing the Window DOM", async () => {
+    const navigate = mock(() => undefined);
+    for (const action of ["/usage", "/calls"] as const) {
+      await mount(navigate, "7d", action);
+      const baseline = container.querySelector(".window-filter")!.outerHTML;
+      const group = container.querySelector("[role='radiogroup'][aria-label='Time range']")!;
+      expect(group.parentElement?.getAttribute("data-testid")).toBe("window-filter-controls");
+      expect(group.parentElement?.querySelector(".filter-chip")).toBeNull();
+
+      await mount(navigate, "7d", action, { model: "fast" });
+      expect(container.querySelector(".filter-chip")?.textContent).toBe("1 active");
+      expect(container.querySelector(".window-filter")!.outerHTML).toBe(baseline);
+      expect(container.querySelector(".window-filter")!.querySelector(".filter-chip")).toBeNull();
+      expect(Array.from(container.querySelector(".window-filter")!.querySelectorAll("button")).some((button) => button.textContent?.includes("Reset"))).toBe(false);
+      const status = container.querySelector("[data-testid='filter-status']");
+      expect(status).not.toBeNull();
+      expect(container.querySelector("section[aria-label='Dashboard filters']")!.contains(status)).toBe(true);
+
+      await mount(navigate, "30d", action, { model: "fast" });
+      expect(container.querySelector(".filter-chip")?.textContent).toBe("2 active");
+      const reset = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((button) => button.textContent?.includes("Reset"))!;
+      await act(async () => reset.click());
+      expect(navigate).toHaveBeenLastCalledWith(action);
+    }
   });
 
   test("renders an accessible radio group and navigates on preset selection", async () => {
@@ -140,16 +166,22 @@ describe("WindowFilter segmented control", () => {
     expect(container.querySelector("select[aria-label='Timezone']")).not.toBeNull();
     expect(container.querySelector("button[type='submit']")?.textContent).toContain("Apply");
     expect(navigate).toHaveBeenCalledTimes(0);
+
+    await mount(navigate, "custom");
+    expect(container.querySelector(".filter-chip")?.textContent).toBe("1 active");
+    expect(container.querySelector(".window-filter")!.querySelector(".filter-chip")).toBeNull();
+    expect(container.querySelector("form.rangefilter")!.className).toContain("sm:z-10");
   });
 
-  test("arrow, Home, and End keys move and select radio options", async () => {
+  test("arrow, Home, and End keys move and select radio options with active filters", async () => {
     const navigate = mock(() => undefined);
-    await mount(navigate);
+    await mount(navigate, "7d", "/usage", { model: "fast" });
+    expect(container.querySelector(".filter-chip")?.textContent).toBe("1 active");
     const seven = Array.from(container.querySelectorAll<HTMLButtonElement>("[role='radio']")).find((radio) => radio.textContent === "7d")!;
     await act(async () => {
       seven.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
     });
-    expect(navigate).toHaveBeenLastCalledWith("/usage?range=30d");
+    expect(navigate).toHaveBeenLastCalledWith("/usage?range=30d&model=fast");
     expect(document.activeElement?.textContent).toBe("30d");
     await act(async () => {
       document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
@@ -161,6 +193,14 @@ describe("WindowFilter segmented control", () => {
       document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
     });
     expect(document.activeElement?.textContent).toBe("All");
-    expect(navigate).toHaveBeenLastCalledWith("/usage?range=all");
+    expect(navigate).toHaveBeenLastCalledWith("/usage?range=all&model=fast");
+    expect(container.querySelectorAll("button[role='radio'][tabindex='0']")).toHaveLength(1);
+    await act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement?.textContent).toBe("Custom");
+    expect(container.querySelector("button[role='radio'][aria-checked='true']")?.textContent).toBe("Custom");
+    expect(container.querySelectorAll("button[role='radio'][tabindex='0']")).toHaveLength(1);
+    expect(navigate).toHaveBeenCalledTimes(2);
   });
 });
