@@ -6,6 +6,8 @@ import { JsonView } from "./JsonView";
 import { PlainTextView, VirtualText } from "./PlainTextView";
 import { mergeStreamEvents, supportsDeltaMerge } from "../lib/streamMerge";
 import type { DeltaBlock } from "../lib/streamMerge";
+import { countStreamCategories, streamCategories } from "../lib/streamStats";
+import { formatByteSize, textByteLength } from "../lib/preview";
 
 export type StreamMode = "sse" | "ndjson";
 
@@ -231,20 +233,28 @@ function StreamViewContent({ text, mode }: { text: string; mode: StreamMode }) {
   const protocol = useMemo(() => protocolFor(displayed, mode), [displayed, mode]);
   const merged = useMemo(() => mergeStreamEvents(displayed, protocol), [displayed, protocol]);
   const visible = useMemo(() => merged.slice(0, visibleCount), [merged, visibleCount]);
-  const stats = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const item of displayed) counts.set(item.type, (counts.get(item.type) ?? 0) + 1);
-    return [...counts.entries()];
-  }, [displayed]);
+  const stats = useMemo(() => countStreamCategories(displayed, protocol), [displayed, protocol]);
+  const bytes = useMemo(() => textByteLength(text), [text]);
 
   return (
     <div class="group/code relative" data-testid="stream-view">
       <CopyButton text={text} />
-      <div class="mb-3 flex flex-wrap items-center gap-2 pr-16 text-xs text-fg-muted" data-testid="stream-stats">
-        <span class="badge badge-info" data-testid="stream-protocol">{protocol}</span>
-        <span>{events.length.toLocaleString("en-US")} {mode === "sse" ? "events" : "lines"}</span>
-        {stats.map(([type, count]) => <span class="badge badge-muted" key={type}>{type}: {count}</span>)}
-        {visible.length < merged.length && <span>Showing {visible.length} of {merged.length} merged blocks</span>}
+      <div class="stream-stats" data-testid="stream-stats">
+        <div class="stream-stats-summary">
+          <span class="badge badge-info" data-testid="stream-protocol">{protocol}</span>
+          <span><strong class="font-semibold text-fg">{events.length.toLocaleString("en-US")}</strong> {mode === "sse" ? "events" : "lines"}</span>
+          <span>{formatByteSize(bytes)}</span>
+          <span>{merged.length.toLocaleString("en-US")} display blocks</span>
+        </div>
+        <div class="stream-stats-grid" data-testid="stream-categories" aria-label="Stream event categories">
+          {streamCategories.map(({ key, label }) => (
+            <div class={`stream-stat-chip stream-stat-${key}`} data-category={key} key={key}>
+              <span>{label}</span>
+              <strong>{stats[key].toLocaleString("en-US")}</strong>
+            </div>
+          ))}
+        </div>
+        {visible.length < merged.length && <div class="mt-2 text-fg-subtle">Showing {visible.length} of {merged.length} display blocks</div>}
       </div>
 
       {events.length === 0 ? (

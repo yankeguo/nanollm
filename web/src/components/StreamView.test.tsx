@@ -70,8 +70,8 @@ describe("StreamView", () => {
     expect(container.querySelector("[data-testid='stream-delta']")?.textContent).toContain("你好");
     expect(container.querySelector("[data-testid='stream-done']")?.textContent).toBe("[DONE]");
     expect(container.querySelector("[data-testid='stream-protocol']")?.textContent).toBe("Anthropic messages");
-    expect(container.querySelector("[data-testid='stream-stats']")?.textContent).toContain("content_block_delta: 1");
-    expect(container.querySelector("[data-testid='stream-stats']")?.textContent).toContain("[DONE]: 1");
+    expect(container.querySelector("[data-category='text'] strong")?.textContent).toBe("1");
+    expect(container.querySelector("[data-category='control'] strong")?.textContent).toBe("1");
   });
 
   test("OpenAI chat completions are identified from choices", async () => {
@@ -80,13 +80,14 @@ describe("StreamView", () => {
     expect(container.querySelectorAll("[data-testid='stream-event']")).toHaveLength(1);
     expect(container.querySelectorAll("[data-testid='stream-delta']")).toHaveLength(1);
     expect(container.querySelector("[data-testid='stream-delta']")?.textContent).toContain("Hi");
-    expect(container.querySelector("[data-testid='stream-stats']")?.textContent).toContain("data: 1");
+    expect(container.querySelector("[data-category='text'] strong")?.textContent).toBe("1");
+    expect(container.querySelector("[data-category='control'] strong")?.textContent).toBe("1");
   });
 
   test("OpenAI responses are identified from response event names", async () => {
     await mount('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"Hi"}\n\n', "sse");
     expect(container.querySelector("[data-testid='stream-protocol']")?.textContent).toBe("OpenAI responses");
-    expect(container.querySelector("[data-testid='stream-stats']")?.textContent).toContain("response.output_text.delta: 1");
+    expect(container.querySelector("[data-category='text'] strong")?.textContent).toBe("1");
     expect(container.querySelector("[data-testid='stream-delta']")?.textContent).toContain("Hi");
     expect(container.querySelector("[data-testid='stream-delta']")?.getAttribute("data-channel")).toBe("text");
   });
@@ -119,6 +120,16 @@ describe("StreamView", () => {
       expect(container.querySelectorAll("[data-testid='stream-delta']")).toHaveLength(3);
       expect(container.querySelectorAll("[data-testid='stream-event']")).toHaveLength(2);
       expect([...container.querySelectorAll("[data-testid='stream-delta']")].map((node) => node.getAttribute("data-channel"))).toEqual(["thinking", "text", "tool_args"]);
+      const categories = container.querySelector("[data-testid='stream-categories']")!;
+      expect(categories.classList.contains("stream-stats-grid")).toBe(true);
+      expect(categories.children).toHaveLength(5);
+      expect(container.querySelector("[data-category='thinking'] strong")?.textContent).toBe("2");
+      expect(container.querySelector("[data-category='text'] strong")?.textContent).toBe("2");
+      expect(container.querySelector("[data-category='tools'] strong")?.textContent).toBe("2");
+      expect(container.querySelector("[data-category='control'] strong")?.textContent).toBe("2");
+      expect(container.querySelector("[data-category='other'] strong")?.textContent).toBe("0");
+      expect(container.querySelector("[data-testid='stream-stats']")?.textContent).not.toContain("content_block_delta:");
+      expect(container.querySelector("[data-testid='stream-stats']")?.textContent).toContain("B");
       expect(container.textContent).toContain("think more");
       expect(container.textContent).toContain("hello world");
       expect(container.textContent).toContain('{"arg":true}');
@@ -156,7 +167,9 @@ describe("StreamView", () => {
     expect(container.querySelectorAll("[data-testid='json-view']")).toHaveLength(2);
     expect(container.querySelector("[data-testid='stream-raw']")?.textContent).toBe(bad);
     expect(container.querySelector("[data-testid='stream-protocol']")?.textContent).toBe("Ollama NDJSON");
-    expect(container.querySelector("[data-testid='stream-stats']")?.textContent).toContain("line: 3");
+    expect(container.querySelector("[data-category='text'] strong")?.textContent).toBe("1");
+    expect(container.querySelector("[data-category='control'] strong")?.textContent).toBe("1");
+    expect(container.querySelector("[data-category='other'] strong")?.textContent).toBe("1");
   });
 
   test("an empty stream has stats and a copy control but no event nodes", async () => {
