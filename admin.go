@@ -61,7 +61,19 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad form", http.StatusBadRequest)
 			return
 		}
-		if !s.checkAdminLogin(r.Form.Get("username"), r.Form.Get("password")) {
+		// Serialize the memory-hard derivation independently of the failed-response
+		// delay slot. Successful logins can still complete while a failure sleeps.
+		var loginOK bool
+		select {
+		case s.adminLoginScryptSlot <- struct{}{}:
+			func() {
+				defer func() { <-s.adminLoginScryptSlot }()
+				loginOK = s.checkAdminLogin(r.Form.Get("username"), r.Form.Get("password"))
+			}()
+		case <-r.Context().Done():
+			return
+		}
+		if !loginOK {
 			select {
 			case s.adminLoginFailureSlot <- struct{}{}:
 				defer func() { <-s.adminLoginFailureSlot }()

@@ -26,7 +26,9 @@ Providers for a model are tried **in order**, but only those whose `protocols` l
 
 ```bash
 cp config.example.yaml config.yaml
-# edit mysql.dsn, admin password, api_keys, providers, and models
+# Generate admin.password_scrypt without putting the password in shell history:
+read -rs PASSWORD && printf '%s\n' "$PASSWORD" | go run ./scripts/gen-admin-password
+# edit mysql.dsn, admin.password_scrypt, admin.secret_key, api_keys, providers, and models
 # optionally enable s3 for archived details and attachments
 go run . -config config.yaml -listen :8080
 ```
@@ -96,7 +98,10 @@ s3:
   prefix: nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  # Example only: the hash of the placeholder password REPLACE_ME.
+  password_scrypt: $scrypt$ln=15,r=8,p=1$p4ZkkEnbaLrg9W2WeG9V0w$L3AGlLF/mmjVa/qp0WoAh9e8mXHkvOYAaOnkcRTYOMM
+  # Recommended for persistent sessions across restarts and replicas.
+  secret_key: REPLACE_ME
 api_keys:
   - name: alice
     value: sk-REPLACE_ME
@@ -169,7 +174,8 @@ models:
 | `s3.gzip_threshold` | no | Uncompressed JSON byte count at which gzip is used; default `1048576` (1 MiB), `0` disables gzip |
 | `s3.prefix` | no | Clean relative key prefix prepended to every object; empty stores at `calls/...` and `files/...` |
 | `admin.username` | yes | Admin UI login name |
-| `admin.password` | yes | Admin UI login password |
+| `admin.password_scrypt` | yes | Self-describing scrypt hash of the admin UI login password; plaintext `admin.password` is rejected at startup |
+| `admin.secret_key` | no | HS256 signing key for admin JWT sessions. Empty generates a random 32-byte in-memory key, so restarts/replicas invalidate sessions; configure an independent stable random secret in production |
 | `api_keys[].name` | yes | Identifier for this key (must be unique) |
 | `api_keys[].value` | yes | Secret the client must send |
 | `providers[].name` | yes | Vendor name (globally unique). Used for `llm_call_index.provider` |
@@ -187,7 +193,7 @@ models:
 
 Rules:
 
-- Admin username and password are required.
+- Admin username and scrypt password hash are required.
 - MySQL DSN is required; timestamps are stored in UTC.
 - At least one API key, one provider, and one model are required.
 - Provider names are unique globally; model names are unique; association names are unique **within** a model.
@@ -203,6 +209,26 @@ Rules:
 
 See `config.example.yaml` for additional provider examples.
 
+### Admin password hashes
+
+`admin.password_scrypt` stores only a self-describing scrypt hash; nanollm does not store or compare a plaintext admin password. Generate one from stdin so the password does not enter shell history:
+
+```bash
+read -rs PASSWORD && printf '%s\n' "$PASSWORD" | go run ./scripts/gen-admin-password
+# Pipeline form (the password may be retained by your shell history):
+echo 'my-password' | go run ./scripts/gen-admin-password
+# Operational self-check: exit 0 for a match, 1 for a mismatch or invalid input.
+echo 'my-password' | go run ./scripts/gen-admin-password -verify '$scrypt$ln=15,r=8,p=1$<salt>$<hash>'
+```
+
+The output format is `$scrypt$ln=15,r=8,p=1$<salt-base64>$<hash-base64>`, using unpadded standard base64, a 16-byte random salt, and a 32-byte derived key. Empty passwords and passwords over 1024 bytes are rejected. Parsing is strict and rejects malformed encodings plus `ln > 20`, `r > 32`, or `p > 16` before key derivation. The legacy `admin.password` key fails startup with migration instructions, even when empty.
+
+The generator defaults to `N=2^15` (`ln=15`), `r=8`, `p=1`, which uses about 32 MiB per derivation. OWASP recommends the stronger `N=2^17` for new password storage; the lower default is a deliberate memory/CPU balance for this single-admin login endpoint. A separate global scrypt slot serializes password verification to at most one derivation per server. After verification, failed responses use the existing 1-second global failure slot and immediately throttle additional failures; successful logins can still complete while a failure sleeps.
+
+A successful login issues an HS256 JWT in the same HttpOnly, SameSite=Lax, 12-hour cookie. Its claims are `sub`, `iat`, and `exp`; verification requires exactly `alg=HS256`, a valid constant-time HMAC comparison, a matching `sub`, and an unexpired `exp`. Tokens use unpadded base64url segments. `iat` is optional during verification and may not be more than one minute in the future.
+
+`admin.secret_key` is the JWT signing key, independent of the password hash. **Configure a stable random secret (at least 32 bytes) in production.** If it is empty, nanollm generates a random 32-byte key in memory at startup and logs only that fact; sessions then stop validating after a restart, and separate replicas cannot validate one another's cookies. Rotating `secret_key` invalidates every existing admin session. Changing only the password hash does not revoke already-issued JWTs. The frontend login form and session flow are unchanged.
+
 ## Authentication
 
 LLM API routes except `GET /healthz` require a configured key:
@@ -213,7 +239,7 @@ LLM API routes except `GET /healthz` require a configured key:
 
 Unknown or missing keys return `401`. OpenAI routes use `{"error":{"type":"invalid_request_error","message":"invalid api key"}}`. Anthropic `POST /api.anthropic.com/v1/messages` uses `{"type":"error","error":{"type":"authentication_error","message":"invalid api key"}}`. The Bailian multimodal embedding route uses the DashScope shape `{"code":"...","message":"..."}`. The System One route uses `{"detail":{"error_type":"authentication_error","message":"invalid api key"}}`; other System One errors are `{"detail":"..."}`.
 
-The admin UI (`/usage`, `/calls`, `/calls/{id}`, `/calls/{id}/request`, `/calls/{id}/response`, `/files/{sha}`) uses `admin.username` / `admin.password` and an HttpOnly cookie (`nanollm_admin`, 12h, SameSite=Lax). `Secure` is set when the request is TLS or `X-Forwarded-Proto: https`. `/login` is unauthenticated. Failed logins use one global failure slot per server: the slot holder sleeps 1s before returning 401, while additional failed attempts during that delay immediately receive **429 `too many failed login attempts`**. Successful logins are not limited, at most one failed-login goroutine sleeps, and the limiter does not read `RemoteAddr`, `X-Forwarded-For`, or any other client-IP header; it deliberately does not trust spoofable forwarding headers. With a missing/expired session, HTML navigation redirects to `/login`, while `Accept: application/json` receives **401 JSON** so partial navigation never parses the login page as data. `POST /logout` requires a valid session and checks the browser origin: a present `Origin` must exactly match the request host and the expected scheme (TLS, or `X-Forwarded-Proto: https`), and that check is decisive—`Sec-Fetch-Site: same-site` cannot veto a validated `Origin`; when `Origin` is absent (old browsers, non-browser clients), `Sec-Fetch-Site` is the fallback and only `same-origin`, `none`, or a missing header is accepted, so `same-site`/`cross-site` requests without `Origin` are still rejected. The two body routes exist only for the opt-in detail proxy. Direct attachment/body URLs are object-storage URLs, not API-key-authenticated LLM endpoints, and cross-origin body fetches omit admin cookies. Only authenticated admin responses add the selected S3 public origin to CSP `img-src`, `media-src`, and `connect-src`; `/login` and unauthenticated redirects expose only `'self'`. Origins containing CSP delimiters, whitespace, quotes, commas, semicolons, or backslashes are rejected rather than interpolated into a response header.
+The admin UI (`/usage`, `/calls`, `/calls/{id}`, `/calls/{id}/request`, `/calls/{id}/response`, `/files/{sha}`) uses `admin.username` / `admin.password_scrypt` for login and an HS256 JWT in an HttpOnly cookie (`nanollm_admin`, 12h, SameSite=Lax). `Secure` is set when the request is TLS or `X-Forwarded-Proto: https`. `/login` is unauthenticated. Failed logins use one global failure slot per server: the slot holder sleeps 1s before returning 401, while additional failed attempts during that delay immediately receive **429 `too many failed login attempts`**. Successful logins are not limited, at most one failed-login goroutine sleeps, and the limiter does not read `RemoteAddr`, `X-Forwarded-For`, or any other client-IP header; it deliberately does not trust spoofable forwarding headers. With a missing/expired session, HTML navigation redirects to `/login`, while `Accept: application/json` receives **401 JSON** so partial navigation never parses the login page as data. `POST /logout` requires a valid session and checks the browser origin: a present `Origin` must exactly match the request host and the expected scheme (TLS, or `X-Forwarded-Proto: https`), and that check is decisive—`Sec-Fetch-Site: same-site` cannot veto a validated `Origin`; when `Origin` is absent (old browsers, non-browser clients), `Sec-Fetch-Site` is the fallback and only `same-origin`, `none`, or a missing header is accepted, so `same-site`/`cross-site` requests without `Origin` are still rejected. The two body routes exist only for the opt-in detail proxy. Direct attachment/body URLs are object-storage URLs, not API-key-authenticated LLM endpoints, and cross-origin body fetches omit admin cookies. Only authenticated admin responses add the selected S3 public origin to CSP `img-src`, `media-src`, and `connect-src`; `/login` and unauthenticated redirects expose only `'self'`. Origins containing CSP delimiters, whitespace, quotes, commas, semicolons, or backslashes are rejected rather than interpolated into a response header.
 
 For HTTPS deployments, nanollm sets **`Strict-Transport-Security: max-age=31536000`** only when the request uses TLS or `X-Forwarded-Proto` is the single value `https` (case-insensitive), and the request host is not `localhost`, a `.localhost` subdomain, or a loopback IP. Plain HTTP and localhost/loopback requests do not receive HSTS; `includeSubDomains` and `preload` are not set. Behind a reverse proxy, allow only a trusted proxy to set or overwrite `X-Forwarded-Proto` and pass the original request host through—this is the same trust boundary used for the Secure cookie decision. Do not forward an arbitrary client-supplied XFP value.
 

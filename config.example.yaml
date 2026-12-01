@@ -39,7 +39,12 @@ mysql:
 #   prefix: nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  # Generate with: read -rs PASSWORD && printf '%s\n' "$PASSWORD" | go run ./scripts/gen-admin-password
+  # This example hash is for the placeholder password REPLACE_ME.
+  password_scrypt: $scrypt$ln=15,r=8,p=1$p4ZkkEnbaLrg9W2WeG9V0w$L3AGlLF/mmjVa/qp0WoAh9e8mXHkvOYAaOnkcRTYOMM
+  # Recommended in production: an independent random secret for HS256 admin JWTs.
+  # Empty generates a random 32-byte in-memory key; sessions expire on restart.
+  # secret_key: REPLACE_ME
 api_keys:
   - name: default
     value: sk-REPLACE_ME

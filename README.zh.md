@@ -26,7 +26,9 @@ nanollm 是一个 OpenAI / Anthropic 兼容的 LLM 反向代理。客户端使�
 
 ```bash
 cp config.example.yaml config.yaml
-# 修改 mysql.dsn、admin、api_keys、providers、models。
+# 从 stdin 生成 admin.password_scrypt，密码不进入 shell history：
+read -rs PASSWORD && printf '%s\n' "$PASSWORD" | go run ./scripts/gen-admin-password
+# 修改 mysql.dsn、admin.password_scrypt、admin.secret_key、api_keys、providers、models。
 # 如需 request/response 和附件归档，再启用 s3。
 go run . -config config.yaml -listen :8080
 ```
@@ -100,7 +102,10 @@ s3:
 
 admin:
   username: admin
-  password: REPLACE_ME
+  # 仅为示例：占位密码 REPLACE_ME 的哈希。
+  password_scrypt: $scrypt$ln=15,r=8,p=1$p4ZkkEnbaLrg9W2WeG9V0w$L3AGlLF/mmjVa/qp0WoAh9e8mXHkvOYAaOnkcRTYOMM
+  # 生产环境建议配置，保证重启及多副本间会话有效。
+  secret_key: REPLACE_ME
 api_keys:
   - name: default
     value: sk-REPLACE_ME
@@ -137,7 +142,7 @@ models:
 
 ### 4.1 基础配置约束
 
-- `mysql.dsn`、`admin.username`、`admin.password` 必填；至少配置一个 API Key、一个供应商、一个模型。
+- `mysql.dsn`、`admin.username`、`admin.password_scrypt` 必填；至少配置一个 API Key、一个供应商、一个模型。
 - MySQL DSN 会强制使用 `charset=utf8mb4`、`parseTime=true`、`loc=UTC`、`time_zone='UTC'`；数据库时间统一为 UTC。
 - API Key 的 name 和 value 分别唯一；供应商 name 全局唯一；模型 name 唯一；模型内供应商关联 name 唯一。
 - 每个供应商至少定义一个协议块。协议块的 `url` 是完整上游 URL，不是 base URL；上游认证放入 `headers`。
@@ -147,7 +152,27 @@ models:
 - `presign_ttl` 必须符合 SigV4 的 **1 秒至 168 小时（7 天），含边界**，可写 Go duration（如 `2h`、`168h`）或天数（如 `7d`）；默认 `168h`。
 - `gzip_threshold` 必须是非负整数，默认 `1048576`；`prefix` 必须是干净的相对 key 前缀，不能含父目录跳转。
 
-### 4.2 S3 字段表
+### 4.2 管理密码哈希
+
+配置只保存 `admin.password_scrypt`，不再保存或比较明文管理密码。从 stdin 生成哈希，避免密码进入 shell history：
+
+```bash
+read -rs PASSWORD && printf '%s\n' "$PASSWORD" | go run ./scripts/gen-admin-password
+# 也可使用管道，但密码可能被 shell history 记录：
+echo 'my-password' | go run ./scripts/gen-admin-password
+# 运维自检：匹配退出码为 0，不匹配或输入非法为 1。
+echo 'my-password' | go run ./scripts/gen-admin-password -verify '$scrypt$ln=15,r=8,p=1$<salt>$<hash>'
+```
+
+格式为 `$scrypt$ln=15,r=8,p=1$<salt-base64>$<hash-base64>`，使用无 padding 的标准 base64、16 字节随机 salt 和 32 字节派生 key。空密码和超过 1024 字节的密码会被拒绝。解析严格检查格式，并在派生前拒绝 `ln > 20`、`r > 32`、`p > 16`。旧 `admin.password` 键即使为空也会触发启动失败，错误中包含迁移命令。
+
+默认 `N=2^15`（`ln=15`）、`r=8`、`p=1`，单次派生约需 32 MiB。OWASP 对新密码存储推荐更强的 `N=2^17`；这里针对单管理员登录端点选择较低的内存/CPU 开销作为平衡。独立的全局 scrypt 槽把每个 Server 的密码校验串行化为最多一次派生。校验后，失败响应沿用 1 秒全局失败槽并立即限流额外失败；成功登录仍可在失败响应等待期间完成。
+
+登录成功后签发 HS256 JWT，写入原有 HttpOnly、SameSite=Lax、12 小时 Cookie。claims 为 `sub`、`iat`、`exp`；校验要求 `alg` 严格等于 `HS256`、HMAC 常量时间比较通过、`sub` 匹配且 `exp` 未过期。各段使用无 padding 的 base64url。`iat` 在校验时可选，但不得比当前时间晚超过 1 分钟。
+
+`admin.secret_key` 是独立于密码哈希的 JWT 签名密钥，**生产环境建议配置至少 32 字节的稳定随机 secret**。为空时，nanollm 启动时在内存生成随机 32 字节 key，只记录生成事件而不打印 key；重启后旧会话失效，不同副本也无法互认 Cookie。轮换 `secret_key` 会使所有既有管理会话失效；仅修改密码哈希不会撤销已经签发的 JWT。前端登录表单和会话流程不变。
+
+### 4.3 S3 字段表
 
 | 字段 | 是否必填 | 说明 |
 |---|---|---|
@@ -741,7 +766,7 @@ Go template 只执行 `web/view/app.html`，输出 HTML 骨架、**初始为空�
 
 Usage/Calls 的筛选和 Calls 分页使用局部 fetch 更新当前页面，配合 `history.pushState` / `popstate` 保留前进后退行为，**不进行全页刷新**。esbuild 将 TS/TSX entry 打包为浏览器 IIFE，PostCSS 编译 Tailwind 4 的 `main.css`，JS/CSS 都输出为 `web/dist` 下的 `[name]-[hash]` 文件，并继续通过 `go:embed` 嵌入 Go 二进制、由 `/static/` 提供。
 
-管理 Cookie 名为 `nanollm_admin`，HttpOnly、SameSite=Lax、有效期 12 小时；TLS 或 `X-Forwarded-Proto: https` 时设置 Secure。
+管理 Cookie 名为 `nanollm_admin`，内容是 HS256 JWT，HttpOnly、SameSite=Lax、有效期 12 小时；TLS 或 `X-Forwarded-Proto: https` 时设置 Secure。签名密钥来自 `admin.secret_key`；为空时使用启动时生成的内存随机 key，重启后旧会话失效，生产环境应显式配置稳定随机值。
 
 常见现象：
 

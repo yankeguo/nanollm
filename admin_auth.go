@@ -2,24 +2,36 @@ package main
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"log"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	adminCookieName = "nanollm_admin"
-	adminCookieTTL  = 12 * time.Hour
+	adminCookieName      = "nanollm_admin"
+	adminCookieTTL       = 12 * time.Hour
+	adminJWTClockSkew    = time.Minute
+	adminSecretKeyLength = 32
 )
 
-func adminCookieKey(username, password string) []byte {
-	sum := sha256.Sum256([]byte("nanollm-admin\n" + username + "\n" + password))
-	return sum[:]
+func newAdminSigningKey(configured string) []byte {
+	if configured != "" {
+		return []byte(configured)
+	}
+	key := make([]byte, adminSecretKeyLength)
+	if _, err := rand.Read(key); err != nil {
+		panic(fmt.Errorf("generate admin secret key: %w", err))
+	}
+	log.Print("admin secret key generated in memory; sessions will not survive a restart")
+	return key
 }
 
 func constEqSHA256(a, b string) bool {
@@ -28,30 +40,84 @@ func constEqSHA256(a, b string) bool {
 	return subtle.ConstantTimeCompare(aa[:], bb[:]) == 1
 }
 
+type adminJWTClaims struct {
+	Sub string `json:"sub"`
+	Iat *int64 `json:"iat,omitempty"`
+	Exp *int64 `json:"exp"`
+}
+
 func signAdminCookie(key []byte, username string, exp time.Time) string {
-	expStr := strconv.FormatInt(exp.Unix(), 10)
+	return signAdminJWT(key, username, exp.Add(-adminCookieTTL), exp)
+}
+
+func signAdminJWT(key []byte, username string, iat, exp time.Time) string {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	iatUnix, expUnix := iat.Unix(), exp.Unix()
+	payload, _ := json.Marshal(adminJWTClaims{Sub: username, Iat: &iatUnix, Exp: &expUnix})
+	signingInput := header + "." + base64.RawURLEncoding.EncodeToString(payload)
 	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(username + "|" + expStr))
-	return expStr + "|" + hex.EncodeToString(mac.Sum(nil))
+	_, _ = mac.Write([]byte(signingInput))
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
 func verifyAdminCookie(key []byte, username, value string, now time.Time) bool {
-	expStr, macHex, ok := strings.Cut(value, "|")
-	if !ok || expStr == "" || macHex == "" {
+	parts := strings.Split(value, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
 		return false
 	}
-	exp, err := strconv.ParseInt(expStr, 10, 64)
-	if err != nil || now.Unix() >= exp {
-		return false
-	}
-	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(username + "|" + expStr))
-	want := mac.Sum(nil)
-	got, err := hex.DecodeString(macHex)
+	headerRaw, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
 	if err != nil {
 		return false
 	}
-	return hmac.Equal(got, want)
+	var header map[string]json.RawMessage
+	if err := json.Unmarshal(headerRaw, &header); err != nil {
+		return false
+	}
+	algRaw, found := header["alg"]
+	if !found {
+		return false
+	}
+	var alg string
+	if err := json.Unmarshal(algRaw, &alg); err != nil || alg != "HS256" {
+		return false
+	}
+	got, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
+	if err != nil || len(got) != sha256.Size {
+		return false
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(parts[0] + "." + parts[1]))
+	if !hmac.Equal(got, mac.Sum(nil)) {
+		return false
+	}
+	payload, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var claims map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return false
+	}
+	subRaw, subFound := claims["sub"]
+	expRaw, expFound := claims["exp"]
+	if !subFound || !expFound {
+		return false
+	}
+	var sub string
+	var exp *int64
+	if err := json.Unmarshal(subRaw, &sub); err != nil || sub != username {
+		return false
+	}
+	if err := json.Unmarshal(expRaw, &exp); err != nil || exp == nil || now.Unix() >= *exp {
+		return false
+	}
+	if iatRaw, found := claims["iat"]; found {
+		var iat *int64
+		if err := json.Unmarshal(iatRaw, &iat); err != nil || iat == nil || *iat > now.Add(adminJWTClockSkew).Unix() {
+			return false
+		}
+	}
+	return true
 }
 
 func cookieSecure(r *http.Request) bool {
@@ -141,6 +207,6 @@ func (s *Server) checkAdminLogin(user, pass string) bool {
 		return false
 	}
 	userOK := constEqSHA256(user, s.Config.Admin.Username)
-	passOK := constEqSHA256(pass, s.Config.Admin.Password)
+	passOK := verifyAdminPassword(s.Config.Admin.PasswordScrypt, pass)
 	return userOK && passOK
 }

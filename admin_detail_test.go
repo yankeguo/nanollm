@@ -117,7 +117,7 @@ func (endlessTestReader) Read(p []byte) (int, error) {
 func addAdminTestCookie(req *http.Request, cfg *Config) {
 	req.AddCookie(&http.Cookie{
 		Name:  adminCookieName,
-		Value: signAdminCookie(adminCookieKey(cfg.Admin.Username, cfg.Admin.Password), cfg.Admin.Username, time.Now().Add(time.Hour)),
+		Value: signAdminCookie(newAdminSigningKey(cfg.Admin.SecretKey), cfg.Admin.Username, time.Now().Add(time.Hour)),
 	})
 }
 

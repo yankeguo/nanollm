@@ -16,7 +16,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice
@@ -63,7 +63,7 @@ models:
 	require.Equal(t, "nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm", cfg.MySQL.DSN)
 	require.False(t, cfg.S3.enabled())
 	require.Equal(t, "admin", cfg.Admin.Username)
-	require.Equal(t, "REPLACE_ME", cfg.Admin.Password)
+	require.Equal(t, "$scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8", cfg.Admin.PasswordScrypt)
 	require.NotNil(t, cfg.providers("fast")[0].OpenAICompletions)
 	require.Equal(t, "http://primary.example/v1/chat/completions", cfg.providers("fast")[0].OpenAICompletions.URL)
 	require.Len(t, cfg.providersFor("fast", protocolOpenAICompletions), 2)
@@ -249,7 +249,7 @@ models:
         protocols: [openai_completions]
 `), 0o644))
 	_, err = loadConfig(path)
-	require.ErrorContains(t, err, "admin.password")
+	require.ErrorContains(t, err, "admin.password_scrypt")
 }
 
 func TestLoadConfigTrimsAdminUsername(t *testing.T) {
@@ -260,7 +260,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: "  admin  "
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice
@@ -287,7 +287,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice
@@ -312,7 +312,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice
@@ -353,7 +353,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice
@@ -394,7 +394,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice
@@ -435,7 +435,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice
@@ -516,7 +516,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice
@@ -555,7 +555,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice
@@ -608,7 +608,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice
@@ -634,7 +634,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice
@@ -660,7 +660,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice
@@ -685,7 +685,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice
@@ -711,7 +711,7 @@ mysql:
   dsn: nanollm:REPLACE_ME@tcp(127.0.0.1:3306)/nanollm
 admin:
   username: admin
-  password: REPLACE_ME
+  password_scrypt: $scrypt$ln=1,r=8,p=1$AAECAwQFBgcICQoLDA0ODw$UQpvVod3DW2vIa3vo8MFOgfyAikG6cN61IVLWnSDrV8
 api_keys:
   - name: alice
     value: sk-alice

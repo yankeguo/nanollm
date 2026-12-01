@@ -20,7 +20,7 @@ import (
 
 func adminTestCfg() *Config {
 	cfg := cfgFast(Provider{Name: "x", Model: "x", OpenAICompletions: ep("http://example.invalid")})
-	cfg.Admin = AdminConfig{Username: "admin", Password: "secret"}
+	cfg.Admin = AdminConfig{Username: "admin", PasswordScrypt: testAdminSecretScrypt, SecretKey: "test-admin-secret-key"}
 	return cfg
 }
 
@@ -55,15 +55,15 @@ func TestParseAdminWindow(t *testing.T) {
 	require.Equal(t, "%x-W%v", bucketSQLFormat("week"))
 }
 
-func TestAdminCookieHMAC(t *testing.T) {
-	key := adminCookieKey("admin", "secret")
+func TestAdminJWTCookieHMAC(t *testing.T) {
+	key := newAdminSigningKey("secret")
 	exp := time.Date(2026, 8, 20, 15, 0, 0, 0, time.UTC)
 	val := signAdminCookie(key, "admin", exp)
 	require.True(t, verifyAdminCookie(key, "admin", val, exp.Add(-time.Minute)))
 	require.False(t, verifyAdminCookie(key, "admin", val, exp))
 	require.False(t, verifyAdminCookie(key, "admin", val+"x", exp.Add(-time.Minute)))
 	require.False(t, verifyAdminCookie(key, "other", val, exp.Add(-time.Minute)))
-	require.False(t, verifyAdminCookie(adminCookieKey("admin", "other"), "admin", val, exp.Add(-time.Minute)))
+	require.False(t, verifyAdminCookie(newAdminSigningKey("other"), "admin", val, exp.Add(-time.Minute)))
 }
 
 func TestAdminLoginAndGuard(t *testing.T) {
@@ -98,6 +98,7 @@ func TestAdminLoginAndGuard(t *testing.T) {
 	}
 	require.NotNil(t, cookie)
 	require.True(t, cookie.HttpOnly)
+	require.Equal(t, http.SameSiteLaxMode, cookie.SameSite)
 	require.Equal(t, "/", cookie.Path)
 	require.False(t, cookie.Secure)
 
@@ -119,6 +120,41 @@ func TestAdminLoginAndGuard(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusFound, rec.Code)
 	require.Equal(t, "/login", rec.Header().Get("Location"))
+}
+
+func TestAdminScryptVerificationIsSerialized(t *testing.T) {
+	s := NewServer(adminTestCfg(), nil, nil)
+	s.adminLoginScryptSlot <- struct{}{}
+	locked := true
+	defer func() {
+		if locked {
+			<-s.adminLoginScryptSlot
+		}
+	}()
+	started := make(chan struct{})
+	done := make(chan int, 1)
+	go func() {
+		close(started)
+		req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader("username=admin&password=secret"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		done <- rec.Code
+	}()
+	<-started
+	select {
+	case code := <-done:
+		t.Fatalf("login bypassed the occupied scrypt slot with status %d", code)
+	case <-time.After(50 * time.Millisecond):
+	}
+	<-s.adminLoginScryptSlot
+	locked = false
+	select {
+	case code := <-done:
+		require.Equal(t, http.StatusFound, code)
+	case <-time.After(2 * time.Second):
+		t.Fatal("login did not resume after releasing the scrypt slot")
+	}
 }
 
 func TestCookieSecureFromForwardedProto(t *testing.T) {

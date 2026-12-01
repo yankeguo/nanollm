@@ -19,6 +19,7 @@ type Server struct {
 	DB                    *gorm.DB
 	Store                 CallDetailStore
 	adminKey              []byte
+	adminLoginScryptSlot  chan struct{}
 	adminLoginFailureSlot chan struct{}
 	started               int64
 }
@@ -29,6 +30,7 @@ func NewServer(cfg *Config, logger CallLogger, db *gorm.DB, stores ...CallDetail
 		Client:                defaultClient,
 		Logger:                logger,
 		DB:                    db,
+		adminLoginScryptSlot:  make(chan struct{}, 1),
 		adminLoginFailureSlot: make(chan struct{}, 1),
 		started:               time.Now().Unix(),
 	}
@@ -36,7 +38,7 @@ func NewServer(cfg *Config, logger CallLogger, db *gorm.DB, stores ...CallDetail
 		s.Store = stores[0]
 	}
 	if cfg != nil {
-		s.adminKey = adminCookieKey(cfg.Admin.Username, cfg.Admin.Password)
+		s.adminKey = newAdminSigningKey(cfg.Admin.SecretKey)
 	}
 	return s
 }

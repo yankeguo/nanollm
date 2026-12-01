@@ -104,7 +104,7 @@ func TestRustFSRealEndToEnd(t *testing.T) {
 		logger := newAsyncGormCallLogger(db, store)
 		t.Cleanup(logger.Close)
 		cfg := cfgFast(Provider{Name: "primary", Model: "upstream-model", OpenAICompletions: ep(upstream.URL)})
-		cfg.Admin = AdminConfig{Username: "admin", Password: "secret"}
+		cfg.Admin = AdminConfig{Username: "admin", PasswordScrypt: testAdminSecretScrypt, SecretKey: "test-admin-secret-key"}
 		handler := NewServer(cfg, logger, db, store).Handler()
 		proxy := httptest.NewServer(handler)
 		defer proxy.Close()

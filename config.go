@@ -29,8 +29,9 @@ type Config struct {
 }
 
 type AdminConfig struct {
-	Username string `yaml:"username"`
-	Password string `yaml:"password"`
+	Username       string `yaml:"username"`
+	PasswordScrypt string `yaml:"password_scrypt"`
+	SecretKey      string `yaml:"secret_key"`
 }
 
 type MySQLConfig struct {
@@ -166,6 +167,18 @@ func loadConfig(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Detect the removed plaintext key separately instead of retaining a
+	// plaintext password field or enabling KnownFields for unrelated settings.
+	// Map membership also detects empty and null admin.password values.
+	var legacy struct {
+		Admin map[string]any `yaml:"admin"`
+	}
+	if err := yaml.Unmarshal(raw, &legacy); err != nil {
+		return nil, err
+	}
+	if _, found := legacy.Admin["password"]; found {
+		return nil, fmt.Errorf("config: admin.password has been removed; use admin.password_scrypt and generate it with `go run ./scripts/gen-admin-password`")
+	}
 	var cfg Config
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return nil, err
@@ -279,8 +292,11 @@ func (c *Config) validate() error {
 	if c.Admin.Username == "" {
 		return fmt.Errorf("config: admin.username is required")
 	}
-	if c.Admin.Password == "" {
-		return fmt.Errorf("config: admin.password is required")
+	if c.Admin.PasswordScrypt == "" {
+		return fmt.Errorf("config: admin.password_scrypt is required")
+	}
+	if _, err := parseAdminScryptHash(c.Admin.PasswordScrypt); err != nil {
+		return fmt.Errorf("config: admin.password_scrypt is invalid: %w", err)
 	}
 	return nil
 }
