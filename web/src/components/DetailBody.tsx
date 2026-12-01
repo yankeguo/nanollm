@@ -3,6 +3,7 @@ import type { DetailData } from "../types";
 import type { Fetch } from "../lib/data";
 import { fetchDetailBody } from "../lib/detail";
 import { JsonView } from "./JsonView";
+import { PlainTextView } from "./PlainTextView";
 
 export function DetailBody({
   kind,
@@ -43,7 +44,8 @@ export function DetailBody({
       controller.abort();
     };
   }, [kind, detail, pageURL, fetchImpl]);
-  const title = kind === "request" ? "Request JSON" : "Response JSON";
+  const streaming = kind === "response" && (detail.call.response_mode === "sse" || detail.call.response_mode === "ndjson");
+  const title = kind === "request" ? "Request JSON" : streaming ? `Response ${detail.call.response_mode.toUpperCase()} stream` : "Response JSON";
   const icon = kind === "request" ? "icon-[lucide--arrow-up-right]" : "icon-[lucide--arrow-down-left]";
   return (
     <section class="card mb-6" aria-label={title}>
@@ -65,7 +67,7 @@ export function DetailBody({
             <div><h3 class="font-semibold">Unable to load {kind}</h3><p class="mt-1 break-words">{error}</p></div>
           </div>
         )}
-        {!loading && !error && text && <JsonView text={text} />}
+        {!loading && !error && text && (kind === "request" || !streaming ? <JsonView text={text} /> : <PlainTextView text={text} />)}
         {!loading && !error && !text && (
           <div class="empty">
             <span class="empty-icon" aria-hidden="true"><span class="icon-[lucide--file-x]" /></span>

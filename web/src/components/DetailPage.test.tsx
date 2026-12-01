@@ -6,6 +6,7 @@ import { DetailPage } from "../pages/DetailPage";
 import { CallFiles } from "./CallFiles";
 import { CopyButton } from "./CopyButton";
 import { JsonView } from "./JsonView";
+import { PlainTextView, plainTextPreviewLimit } from "./PlainTextView";
 import { fetchDetailBody } from "../lib/detail";
 import { pageData, jsonResponse, testCall, testDetail } from "../test/fixtures";
 
@@ -346,6 +347,66 @@ describe("detail interaction and information architecture", () => {
     expect(container.querySelector(".codebox")?.textContent).toContain("payload-1999");
     expect(container.querySelectorAll(".json-key")).toHaveLength(0);
     expect(container.querySelector("button.copybtn")).not.toBeNull();
+    await act(async () => render(null, container));
+  });
+
+  test("streaming responses are plain text while their requests remain structured JSON", async () => {
+    const detail = { ...testDetail, call: { ...testCall, response_mode: "sse" } };
+    const fetchMock = mock(async (input: RequestInfo | URL) => String(input).includes("request.json")
+      ? new Response('{"model":"fast","stream":true,"messages":[]}')
+      : new Response('data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n'));
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    await act(async () => {
+      render(<DetailPage initial={{ ...pageData("detail"), detail }} fetchImpl={fetchMock as unknown as typeof fetch} />, container);
+    });
+    await act(async () => {
+      for (let i = 0; i < 20; i++) await tick();
+    });
+    const request = container.querySelector("section[aria-label='Request JSON']");
+    const response = container.querySelector("section[aria-label='Response SSE stream']");
+    expect(request?.querySelector("[data-testid='json-view']")).not.toBeNull();
+    expect(request?.querySelector(".json-key")).not.toBeNull();
+    expect(response?.querySelector("[data-testid='plain-text-view']")).not.toBeNull();
+    expect(response?.querySelector("[data-testid='json-view']")).toBeNull();
+    expect(response?.querySelectorAll(".json-key, .json-string, .json-number")).toHaveLength(0);
+    expect(response?.textContent).toContain("data: [DONE]");
+    // Negative controls: routing every body through JsonView fails the missing
+    // plain-text assertion; downgrading requests fails the JSON key assertion.
+    await act(async () => render(null, container));
+  });
+
+  test("non-streaming request and response keep JSON highlighting", async () => {
+    const fetchMock = mock(async (input: RequestInfo | URL) => String(input).includes("request.json")
+      ? new Response('{"request":true}') : new Response('{"response":true}'));
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    await act(async () => {
+      render(<DetailPage initial={detailPage()} fetchImpl={fetchMock as unknown as typeof fetch} />, container);
+    });
+    await act(async () => {
+      for (let i = 0; i < 20; i++) await tick();
+    });
+    expect(container.querySelector("section[aria-label='Request JSON'] .json-key")).not.toBeNull();
+    expect(container.querySelector("section[aria-label='Response JSON'] .json-key")).not.toBeNull();
+    expect(container.querySelector("[data-testid='plain-text-view']")).toBeNull();
+    await act(async () => render(null, container));
+  });
+
+  test("large plain text renders a bounded preview and expands without losing content", async () => {
+    const tail = "COMPLETE-STREAM-TAIL";
+    const raw = "x".repeat(plainTextPreviewLimit + 128) + tail;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    await act(async () => render(<PlainTextView text={raw} />, container));
+    expect(container.querySelector("code")?.textContent).toHaveLength(plainTextPreviewLimit);
+    expect(container.textContent).not.toContain(tail);
+    expect(container.querySelector("button.copybtn")).not.toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>("button:not(.copybtn)")!.click());
+    expect(container.querySelector("code")?.textContent).toBe(raw);
+    expect(container.textContent).toContain(tail);
+    await act(async () => container.querySelector<HTMLButtonElement>("button:not(.copybtn)")!.click());
+    expect(container.querySelector("code")?.textContent).toHaveLength(plainTextPreviewLimit);
     await act(async () => render(null, container));
   });
 
