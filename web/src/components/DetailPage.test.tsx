@@ -374,8 +374,9 @@ describe("detail interaction and information architecture", () => {
     expect(request?.querySelector("[data-testid='json-view']")).not.toBeNull();
     expect(request?.querySelector(".json-key")).not.toBeNull();
     expect(response?.querySelector("[data-testid='stream-view']")).not.toBeNull();
-    expect(response?.querySelectorAll("[data-testid='stream-event']")).toHaveLength(2);
-    expect(response?.querySelector("[data-testid='json-view']")).not.toBeNull();
+    expect(response?.querySelectorAll("[data-testid='stream-event']")).toHaveLength(1);
+    expect(response?.querySelectorAll("[data-testid='stream-delta']")).toHaveLength(1);
+    expect(response?.querySelector("[data-testid='stream-delta']")?.textContent).toContain("hello");
     expect(response?.querySelector("[data-testid='stream-done']")).not.toBeNull();
     expect(response?.querySelector("[data-testid='stream-protocol']")?.textContent).toBe("OpenAI chat completions");
     // Negative controls: routing every body through JsonView fails the event

@@ -3,7 +3,9 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { CopyButton } from "./CopyButton";
 import { JsonView } from "./JsonView";
-import { PlainTextView } from "./PlainTextView";
+import { PlainTextView, VirtualText } from "./PlainTextView";
+import { mergeStreamEvents, supportsDeltaMerge } from "../lib/streamMerge";
+import type { DeltaBlock } from "../lib/streamMerge";
 
 export type StreamMode = "sse" | "ndjson";
 
@@ -122,8 +124,8 @@ function displayEvent(block: StreamEvent, mode: StreamMode): DisplayEvent {
   }
 
   const dataType = validJSON && isRecord(value) && typeof value.type === "string" ? value.type : "";
-  const type = block.event?.trim()
-    || (done ? "[DONE]" : dataType || (mode === "ndjson" ? "line" : block.structured ? "data" : "raw"));
+  const type = dataType || block.event?.trim()
+    || (done ? "[DONE]" : (mode === "ndjson" ? "line" : block.structured ? "data" : "raw"));
   return { block, done, validJSON, value, type };
 }
 
@@ -152,7 +154,7 @@ function protocolFor(events: DisplayEvent[], mode: StreamMode): string {
   return "SSE";
 }
 
-function EventMetadata({ block }: { block: StreamEvent }) {
+function EventMetadata({ block }: { block: Pick<StreamEvent, "event" | "id" | "retry"> }) {
   if (block.event === undefined && block.id === undefined && block.retry === undefined) return null;
   return (
     <div class="mb-2 flex flex-wrap gap-2 text-xs text-fg-muted">
@@ -182,21 +184,58 @@ function StreamEventView({ item, index }: { item: DisplayEvent; index: number })
   );
 }
 
+function MergedDeltaView({ item }: { item: DeltaBlock }) {
+  const label = item.channel === "tool_args" ? "tool args" : item.channel;
+  return (
+    <section
+      class="card"
+      data-testid="stream-delta"
+      data-channel={item.channel}
+      data-block-index={item.blockIndex}
+      data-delta-count={item.count}
+      data-stream-index={item.firstIndex}
+    >
+      <div class="card-body p-3">
+        {item.source && <EventMetadata block={item.source} />}
+        <div class="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-muted">
+          <span class={`badge ${item.channel === "thinking" ? "badge-info" : item.channel === "text" ? "badge-ok" : "badge-warn"}`}>{label}</span>
+          <strong class="font-medium text-fg">{item.count.toLocaleString("en-US")} deltas</strong>
+          <span aria-hidden="true">·</span>
+          <span>{item.characters.toLocaleString("en-US")} chars</span>
+          <span class="min-w-0 break-all text-fg-subtle">block {item.blockIndex} · events {item.firstIndex + 1}–{item.lastIndex + 1}</span>
+        </div>
+        <VirtualText text={item.text} label={`Merged ${label} deltas`} />
+      </div>
+    </section>
+  );
+}
+
+function CompactEventView({ item, index }: { item: DisplayEvent; index: number }) {
+  const summary = (item.block.data ?? item.block.raw).replace(/\s+/g, " ").trim();
+  return (
+    <section class="card" data-testid="stream-event" data-event-type={item.type} data-stream-index={index}>
+      <div class="flex min-w-0 items-center gap-2 px-3 py-2 text-xs">
+        <span class={`badge shrink-0 ${item.done ? "badge-warn" : "badge-muted"}`} data-testid={item.done ? "stream-done" : undefined}>{item.type}</span>
+        <code class="min-w-0 truncate text-fg-muted" title={summary}>{summary || "(empty event)"}</code>
+      </div>
+    </section>
+  );
+}
+
 function StreamViewContent({ text, mode }: { text: string; mode: StreamMode }) {
   const [visibleCount, setVisibleCount] = useState(pageSize);
   useEffect(() => setVisibleCount(pageSize), [text, mode]);
 
   const events = useMemo(() => parseEvents(text, mode), [text, mode]);
-  const visible = useMemo(
-    () => events.slice(0, visibleCount).map((block) => displayEvent(block, mode)),
-    [events, visibleCount, mode],
-  );
-  const protocol = useMemo(() => protocolFor(visible, mode), [visible, mode]);
+  const displayed = useMemo(() => events.map((block) => displayEvent(block, mode)), [events, mode]);
+  const protocol = useMemo(() => protocolFor(displayed, mode), [displayed, mode]);
+  const merged = useMemo(() => mergeStreamEvents(displayed, protocol), [displayed, protocol]);
+  const visible = useMemo(() => merged.slice(0, visibleCount), [merged, visibleCount]);
   const stats = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const item of visible) counts.set(item.type, (counts.get(item.type) ?? 0) + 1);
+    for (const item of displayed) counts.set(item.type, (counts.get(item.type) ?? 0) + 1);
     return [...counts.entries()];
-  }, [visible]);
+  }, [displayed]);
 
   return (
     <div class="group/code relative" data-testid="stream-view">
@@ -205,24 +244,28 @@ function StreamViewContent({ text, mode }: { text: string; mode: StreamMode }) {
         <span class="badge badge-info" data-testid="stream-protocol">{protocol}</span>
         <span>{events.length.toLocaleString("en-US")} {mode === "sse" ? "events" : "lines"}</span>
         {stats.map(([type, count]) => <span class="badge badge-muted" key={type}>{type}: {count}</span>)}
-        {visible.length < events.length && <span>Showing {visible.length} rendered blocks</span>}
+        {visible.length < merged.length && <span>Showing {visible.length} of {merged.length} merged blocks</span>}
       </div>
 
       {events.length === 0 ? (
         <div class="empty" data-testid="stream-empty">Empty {mode.toUpperCase()} stream.</div>
       ) : (
-        <div class="flex flex-col gap-3">
-          {visible.map((item, index) => <StreamEventView key={index} item={item} index={index} />)}
+        <div class="flex flex-col gap-2">
+          {visible.map((item, index) => item.kind === "delta"
+            ? <MergedDeltaView item={item} key={index} />
+            : supportsDeltaMerge(protocol) && (item.event.validJSON || item.event.done)
+              ? <CompactEventView item={item.event} index={item.index} key={index} />
+              : <StreamEventView item={item.event} index={item.index} key={index} />)}
         </div>
       )}
 
-      {visible.length < events.length && (
+      {visible.length < merged.length && (
         <button
           type="button"
           class="btn btn-sm btn-outline-secondary mt-3"
-          onClick={() => setVisibleCount((count) => Math.min(count + pageSize, events.length))}
+          onClick={() => setVisibleCount((count) => Math.min(count + pageSize, merged.length))}
         >
-          Show next {Math.min(pageSize, events.length - visible.length)} {mode === "sse" ? "events" : "lines"}
+          Show next {Math.min(pageSize, merged.length - visible.length)} blocks
         </button>
       )}
     </div>

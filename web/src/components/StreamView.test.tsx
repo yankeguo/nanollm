@@ -1,5 +1,5 @@
 import "../test/dom";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { render } from "preact";
 import { act } from "preact/test-utils";
 import { detectResponseKind } from "../lib/stream";
@@ -45,6 +45,7 @@ describe("StreamView", () => {
   afterEach(async () => {
     await act(async () => render(null, container));
     container.remove();
+    mock.restore();
   });
 
   async function mount(text: string, mode: StreamMode) {
@@ -55,17 +56,18 @@ describe("StreamView", () => {
     const text = "event: content_block_delta\r\n"
       + "id: event-1\r\n"
       + "retry: 1500\r\n"
-      + 'data: {"type":"content_block_delta",\r\n'
+      + 'data: {"type":"content_block_delta","index":0,\r\n'
       + 'data: "delta":{"type":"text_delta","text":"你好"}}\r\n'
       + "\r\n"
       + "data: [DONE]\r\n";
     await mount(text, "sse");
 
-    expect(container.querySelectorAll("[data-testid='stream-event']")).toHaveLength(2);
-    expect(container.querySelectorAll("[data-testid='json-view']")).toHaveLength(1);
-    expect(container.querySelector("[data-testid='stream-event']")?.textContent).toContain("event: content_block_delta");
-    expect(container.querySelector("[data-testid='stream-event']")?.textContent).toContain("id: event-1");
-    expect(container.querySelector("[data-testid='stream-event']")?.textContent).toContain("retry: 1500");
+    expect(container.querySelectorAll("[data-testid='stream-event']")).toHaveLength(1);
+    expect(container.querySelectorAll("[data-testid='stream-delta']")).toHaveLength(1);
+    expect(container.querySelector("[data-testid='stream-delta']")?.textContent).toContain("event: content_block_delta");
+    expect(container.querySelector("[data-testid='stream-delta']")?.textContent).toContain("id: event-1");
+    expect(container.querySelector("[data-testid='stream-delta']")?.textContent).toContain("retry: 1500");
+    expect(container.querySelector("[data-testid='stream-delta']")?.textContent).toContain("你好");
     expect(container.querySelector("[data-testid='stream-done']")?.textContent).toBe("[DONE]");
     expect(container.querySelector("[data-testid='stream-protocol']")?.textContent).toBe("Anthropic messages");
     expect(container.querySelector("[data-testid='stream-stats']")?.textContent).toContain("content_block_delta: 1");
@@ -75,15 +77,58 @@ describe("StreamView", () => {
   test("OpenAI chat completions are identified from choices", async () => {
     await mount('data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"Hi"}}]}\n\ndata: [DONE]\n\n', "sse");
     expect(container.querySelector("[data-testid='stream-protocol']")?.textContent).toBe("OpenAI chat completions");
-    expect(container.querySelectorAll("[data-testid='stream-event']")).toHaveLength(2);
+    expect(container.querySelectorAll("[data-testid='stream-event']")).toHaveLength(1);
+    expect(container.querySelectorAll("[data-testid='stream-delta']")).toHaveLength(1);
+    expect(container.querySelector("[data-testid='stream-delta']")?.textContent).toContain("Hi");
     expect(container.querySelector("[data-testid='stream-stats']")?.textContent).toContain("data: 1");
   });
 
   test("OpenAI responses are identified from response event names", async () => {
-    await mount('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Hi"}\n\n', "sse");
+    await mount('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"Hi"}\n\n', "sse");
     expect(container.querySelector("[data-testid='stream-protocol']")?.textContent).toBe("OpenAI responses");
     expect(container.querySelector("[data-testid='stream-stats']")?.textContent).toContain("response.output_text.delta: 1");
-    expect(container.querySelector("[data-testid='json-view']")).not.toBeNull();
+    expect(container.querySelector("[data-testid='stream-delta']")?.textContent).toContain("Hi");
+    expect(container.querySelector("[data-testid='stream-delta']")?.getAttribute("data-channel")).toBe("text");
+  });
+
+  test("standard JSON type drives merging even with a generic SSE event name", async () => {
+    await mount('event: message\ndata: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"Hi"}\n\n', "sse");
+    expect(container.querySelector("[data-testid='stream-protocol']")?.textContent).toBe("OpenAI responses");
+    expect(container.querySelector("[data-testid='stream-delta']")?.getAttribute("data-channel")).toBe("text");
+    expect(container.querySelector("[data-category='text'] strong")?.textContent).toBe("1");
+  });
+
+  test("three channels merge into exactly channel count plus non-delta events and copy stays raw", async () => {
+    const source = [
+      'data: {"type":"message_start"}',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"think "}}',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"more"}}',
+      'data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hello "}}',
+      'data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"world"}}',
+      'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"arg\\":"}}',
+      'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"true}"}}',
+      'data: {"type":"message_stop"}',
+    ];
+    const text = source.join("\n\n");
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = mock(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      await mount(text, "sse");
+      expect(container.querySelectorAll("[data-testid='stream-delta'], [data-testid='stream-event']")).toHaveLength(5);
+      expect(container.querySelectorAll("[data-testid='stream-delta']")).toHaveLength(3);
+      expect(container.querySelectorAll("[data-testid='stream-event']")).toHaveLength(2);
+      expect([...container.querySelectorAll("[data-testid='stream-delta']")].map((node) => node.getAttribute("data-channel"))).toEqual(["thinking", "text", "tool_args"]);
+      expect(container.textContent).toContain("think more");
+      expect(container.textContent).toContain("hello world");
+      expect(container.textContent).toContain('{"arg":true}');
+      // Negative control: disabling merging produces eight cards and fails the
+      // exact five-block assertion.
+      await act(async () => container.querySelector<HTMLButtonElement>("button.copybtn")!.click());
+      expect(writeText).toHaveBeenCalledWith(text);
+    } finally {
+      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+    }
   });
 
   test("malformed SSE blocks retain their complete raw text instead of JSON highlighting", async () => {
@@ -123,7 +168,28 @@ describe("StreamView", () => {
     expect(container.querySelector(".copybtn")).not.toBeNull();
   });
 
-  test("2000 events initially render 100 DOM blocks and each click appends 100", async () => {
+  test("3000 real delta events render as three channel blocks plus controls", async () => {
+    const source = ['data: {"type":"message_start"}'];
+    for (let index = 0; index < 3000; index++) {
+      const channel = Math.floor(index / 1000);
+      const delta = channel === 0
+        ? { type: "thinking_delta", thinking: `thought-${index};` }
+        : channel === 1 ? { type: "text_delta", text: `text-${index};` } : { type: "input_json_delta", partial_json: `arg-${index};` };
+      source.push(`data: ${JSON.stringify({ type: "content_block_delta", index: channel, delta })}`);
+    }
+    source.push('data: {"type":"message_stop"}');
+    const started = performance.now();
+    await mount(source.join("\n\n"), "sse");
+    const milliseconds = performance.now() - started;
+    expect(container.querySelectorAll("[data-testid='stream-delta']")).toHaveLength(3);
+    expect(container.querySelectorAll("[data-testid='stream-event']")).toHaveLength(2);
+    expect(container.querySelector("[data-channel='thinking']")?.getAttribute("data-delta-count")).toBe("1000");
+    expect(container.querySelector("[data-channel='text']")?.getAttribute("data-delta-count")).toBe("1000");
+    expect(container.querySelector("[data-channel='tool_args']")?.getAttribute("data-delta-count")).toBe("1000");
+    console.log(`StreamView merge: 3002 events -> 5 rendered blocks in ${milliseconds.toFixed(1)} ms`);
+  });
+
+  test("2000 non-delta events paginate as compact blocks without JSON cards", async () => {
     const text = Array.from(
       { length: 2000 },
       (_, index) => `data: {"index":${index},"choices":[]}`,
@@ -133,16 +199,16 @@ describe("StreamView", () => {
     await mount(text, "sse");
     const initialMilliseconds = performance.now() - started;
     expect(container.querySelectorAll("[data-testid='stream-event']")).toHaveLength(100);
-    expect(container.querySelectorAll("[data-testid='json-view']")).toHaveLength(100);
+    expect(container.querySelectorAll("[data-testid='json-view']")).toHaveLength(0);
     expect(container.querySelector("[data-testid='stream-stats']")?.textContent).toContain("2,000 events");
 
-    const more = [...container.querySelectorAll("button")].find((button) => button.textContent?.includes("Show next 100 events"));
+    const more = [...container.querySelectorAll("button")].find((button) => button.textContent?.includes("Show next 100 blocks"));
     expect(more).not.toBeUndefined();
     const expandedAt = performance.now();
     await act(async () => more!.click());
     const expansionMilliseconds = performance.now() - expandedAt;
     expect(container.querySelectorAll("[data-testid='stream-event']")).toHaveLength(200);
-    expect(container.querySelectorAll("[data-testid='json-view']")).toHaveLength(200);
+    expect(container.querySelectorAll("[data-testid='json-view']")).toHaveLength(0);
 
     console.log(`StreamView 2000 events: initial 100 rendered in ${initialMilliseconds.toFixed(1)} ms; next 100 in ${expansionMilliseconds.toFixed(1)} ms`);
   });
