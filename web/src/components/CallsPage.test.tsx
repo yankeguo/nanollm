@@ -141,6 +141,10 @@ describe("Calls filters", () => {
         expect(pager.querySelector("a[aria-label='First page']")).not.toBeNull();
         expect(pager.querySelector("a[aria-label='Last page']")).not.toBeNull();
         expect(pager.querySelector("a[aria-current='page']")?.textContent).toBe("6");
+        pager.querySelectorAll("a[aria-label^='Page ']").forEach((link) => {
+          expect(link.querySelector("span")?.classList.contains("min-w-5")).toBe(true);
+          expect(link.querySelector("span")?.classList.contains("text-center")).toBe(true);
+        });
         expect(pager.textContent).toContain("4");
         expect(pager.textContent).toContain("8");
         expect(pager.textContent).toContain("…");

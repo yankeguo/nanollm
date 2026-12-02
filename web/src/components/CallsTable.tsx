@@ -55,7 +55,7 @@ export function Pager({ calls, navigate }: { calls: CallsData; navigate: (url: s
             <span key={`ellipsis-${index}`} class="px-1.5 text-fg-subtle" aria-hidden="true">…</span>
           ) : (
             <PageLink key={item} url={numberedPageURL(calls, item)} navigate={navigate} label={`Page ${item}`} current={item === calls.page}>
-              <span class="min-w-5">{item}</span>
+              <span class="min-w-5 text-center">{item}</span>
             </PageLink>
           ))}
           <PageLink url={calls.next} navigate={navigate} label="Next page"><span aria-hidden="true">›</span></PageLink>
