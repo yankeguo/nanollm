@@ -258,12 +258,13 @@ function CompactEventView({ item, index }: { item: DisplayEvent; index: number }
   }, [data]);
 
   const collapsed = collapsible && !expanded;
+  const metadata = item.block.event === item.type ? { ...item.block, event: undefined } : item.block;
   return (
     <section class="card" data-testid="stream-event" data-event-type={item.type} data-stream-index={index}>
       <div class="min-w-0 px-3 py-2 text-xs">
         <div class="flex min-w-0 flex-wrap items-center gap-2" data-testid="stream-event-header">
           <span class={`badge shrink-0 ${item.done ? "badge-warn" : "badge-muted"}`} data-testid={item.done ? "stream-done" : "stream-event-type"}>{item.type}</span>
-          <EventMetadata block={item.block} compact />
+          <EventMetadata block={metadata} compact />
         </div>
         <div class={`relative mt-1.5 min-w-0 ${collapsed ? "stream-event-data-gradient" : ""}`}>
           <code

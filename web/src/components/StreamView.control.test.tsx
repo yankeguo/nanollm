@@ -54,7 +54,7 @@ describe("StreamView compact control events", () => {
     await act(async () => button.click());
   }
 
-  test("renders a two-row card with the type badge and SSE metadata in the header", async () => {
+  test("renders one badge when the event name is the type and keeps other metadata", async () => {
     const payload = JSON.stringify({ type: "response.created", detail: "created" });
     const metadata = "event: response.created\nid: evt_123\nretry: 1500\n";
     await mount(`${metadata}data: ${payload}\n\n`);
@@ -69,14 +69,34 @@ describe("StreamView compact control events", () => {
     expect(dataBlock?.previousElementSibling).toBe(header);
     expect(header!.contains(data)).toBe(false);
 
-    const typeBadge = header!.querySelector("[data-testid='stream-event-type']")
-      ?? [...header!.querySelectorAll(".badge")].find((badge) => badge.textContent === "response.created");
-    expect(typeBadge).not.toBeUndefined();
-    expect(typeBadge).not.toBeNull();
-    expect(header!.textContent).toContain("event: response.created");
-    expect(header!.textContent).toContain("id: evt_123");
-    expect(header!.textContent).toContain("retry: 1500");
+    const badges = [...header!.querySelectorAll(".badge")];
+    expect(badges.map((badge) => badge.textContent)).toEqual([
+      "response.created",
+      "id: evt_123",
+      "retry: 1500",
+    ]);
+    expect(header!.querySelectorAll("[data-testid='stream-event-type']")).toHaveLength(1);
+    expect(header!.textContent).not.toContain("event: response.created");
     expect(data.textContent).toBe(payload);
+  });
+
+  test("keeps distinct event and type badges to preserve the raw protocol name", async () => {
+    await mount("event: response.created\ndata: {\"type\":\"response.in_progress\"}\n\n");
+
+    const header = cards()[0]!.querySelector<HTMLElement>("[data-testid='stream-event-header']")!;
+    expect([...header.querySelectorAll(".badge")].map((badge) => badge.textContent)).toEqual([
+      "response.in_progress",
+      "event: response.created",
+    ]);
+  });
+
+  test("renders only the type badge when the event field is absent", async () => {
+    await mount("data: {\"type\":\"response.created\"}\n\n");
+
+    const header = cards()[0]!.querySelector<HTMLElement>("[data-testid='stream-event-header']")!;
+    expect([...header.querySelectorAll(".badge")].map((badge) => badge.textContent)).toEqual([
+      "response.created",
+    ]);
   });
 
   test("keeps long control data monospace and readably wrapped without truncation", async () => {

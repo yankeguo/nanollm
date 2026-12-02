@@ -74,6 +74,15 @@ describe("StreamView", () => {
     expect(container.querySelector("[data-category='control'] strong")?.textContent).toBe("1");
   });
 
+  test("full JSON events keep their original event metadata", async () => {
+    await mount("event: custom\ndata: {\"type\":\"custom\",\"detail\":\"full\"}\n\n", "sse");
+
+    const card = container.querySelector("[data-testid='stream-event']")!;
+    expect(card.querySelector("[data-testid='json-view']")).not.toBeNull();
+    expect(card.querySelector("[data-testid='stream-event-type']")).toBeNull();
+    expect([...card.querySelectorAll(".badge")].map((badge) => badge.textContent)).toEqual(["event: custom"]);
+  });
+
   test("OpenAI chat completions are identified from choices", async () => {
     await mount('data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"Hi"}}]}\n\ndata: [DONE]\n\n', "sse");
     expect(container.querySelector("[data-testid='stream-protocol']")?.textContent).toBe("OpenAI chat completions");
