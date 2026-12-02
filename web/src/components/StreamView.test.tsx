@@ -205,7 +205,11 @@ describe("StreamView", () => {
   test("2000 non-delta events paginate as compact blocks without JSON cards", async () => {
     const text = Array.from(
       { length: 2000 },
-      (_, index) => `data: {"index":${index},"choices":[]}`,
+      (_, index) => `data: ${JSON.stringify({
+        type: "response.created",
+        sequence_number: index,
+        response: { id: `resp_${index}`, output: [{ type: "message", content: [{ type: "output_text", text: "x".repeat(400) }] }] },
+      })}`,
     ).join("\n\n");
 
     const started = performance.now();
@@ -214,6 +218,7 @@ describe("StreamView", () => {
     expect(container.querySelectorAll("[data-testid='stream-event']")).toHaveLength(100);
     expect(container.querySelectorAll("[data-testid='json-view']")).toHaveLength(0);
     expect(container.querySelector("[data-testid='stream-stats']")?.textContent).toContain("2,000 events");
+    const initialDOMNodes = container.querySelectorAll("*").length;
 
     const more = [...container.querySelectorAll("button")].find((button) => button.textContent?.includes("Show next 100 blocks"));
     expect(more).not.toBeUndefined();
@@ -222,7 +227,8 @@ describe("StreamView", () => {
     const expansionMilliseconds = performance.now() - expandedAt;
     expect(container.querySelectorAll("[data-testid='stream-event']")).toHaveLength(200);
     expect(container.querySelectorAll("[data-testid='json-view']")).toHaveLength(0);
+    const expandedDOMNodes = container.querySelectorAll("*").length;
 
-    console.log(`StreamView 2000 events: initial 100 rendered in ${initialMilliseconds.toFixed(1)} ms; next 100 in ${expansionMilliseconds.toFixed(1)} ms`);
+    console.log(`StreamView 2000 control events: initial 100 rendered in ${initialMilliseconds.toFixed(1)} ms (${initialDOMNodes} DOM nodes); next 100 in ${expansionMilliseconds.toFixed(1)} ms (${expandedDOMNodes} DOM nodes)`);
   });
 });

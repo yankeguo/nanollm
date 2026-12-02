@@ -298,6 +298,11 @@ body {
   .stream-stat-tools {
     @apply border-warning/30 bg-warning-soft/45;
   }
+  .stream-event-data-gradient::after {
+    content: "";
+    @apply pointer-events-none absolute inset-x-0 bottom-0 h-4;
+    background: linear-gradient(to top, var(--surface), transparent);
+  }
 
   .notice {
     @apply flex items-start gap-2.5 rounded-lg border border-edge bg-surface-raised px-3.5 py-3 text-sm text-fg-muted;

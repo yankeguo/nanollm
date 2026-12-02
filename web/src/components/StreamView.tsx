@@ -1,6 +1,6 @@
 import { Component } from "preact";
 import type { ComponentChildren } from "preact";
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { CopyButton } from "./CopyButton";
 import { JsonView } from "./JsonView";
 import { PlainTextView, VirtualText } from "./PlainTextView";
@@ -156,10 +156,10 @@ function protocolFor(events: DisplayEvent[], mode: StreamMode): string {
   return "SSE";
 }
 
-function EventMetadata({ block }: { block: Pick<StreamEvent, "event" | "id" | "retry"> }) {
+function EventMetadata({ block, compact = false }: { block: Pick<StreamEvent, "event" | "id" | "retry">; compact?: boolean }) {
   if (block.event === undefined && block.id === undefined && block.retry === undefined) return null;
   return (
-    <div class="mb-2 flex flex-wrap gap-2 text-xs text-fg-muted">
+    <div class={`${compact ? "" : "mb-2 "}flex flex-wrap gap-2 text-xs text-fg-muted`}>
       {block.event !== undefined && <span class="badge badge-muted">event: {block.event || "(empty)"}</span>}
       {block.id !== undefined && <span class="badge badge-muted">id: {block.id || "(empty)"}</span>}
       {block.retry !== undefined && <span class="badge badge-muted">retry: {block.retry || "(empty)"}</span>}
@@ -212,13 +212,80 @@ function MergedDeltaView({ item }: { item: DeltaBlock }) {
   );
 }
 
+const collapsedEventDataHeight = 48;
+const compactResizeHandlers = new WeakMap<Element, () => void>();
+let compactResizeObserver: ResizeObserver | undefined;
+
+function likelyLongEventData(text: string): boolean {
+  return text.length > 160 || text.split("\n").length > 3;
+}
+
 function CompactEventView({ item, index }: { item: DisplayEvent; index: number }) {
-  const summary = (item.block.data ?? item.block.raw).replace(/\s+/g, " ").trim();
+  const data = item.block.data ?? item.block.raw;
+  const summary = data.replace(/\s+/g, " ").trim();
+  const dataID = useId();
+  const dataRef = useRef<HTMLElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [collapsible, setCollapsible] = useState(() => likelyLongEventData(data));
+
+  useLayoutEffect(() => {
+    setExpanded(false);
+    setCollapsible(likelyLongEventData(data));
+    const node = dataRef.current;
+    if (!node) return;
+
+    const measure = () => {
+      // happy-dom has no layout; retain the content-based initial estimate there.
+      if (node.scrollHeight > 0) setCollapsible(node.scrollHeight > collapsedEventDataHeight + 1);
+    };
+    measure();
+
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
+    }
+    if (!compactResizeObserver) {
+      compactResizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) compactResizeHandlers.get(entry.target)?.();
+      });
+    }
+    compactResizeHandlers.set(node, measure);
+    compactResizeObserver.observe(node);
+    return () => {
+      compactResizeObserver?.unobserve(node);
+      compactResizeHandlers.delete(node);
+    };
+  }, [data]);
+
+  const collapsed = collapsible && !expanded;
   return (
     <section class="card" data-testid="stream-event" data-event-type={item.type} data-stream-index={index}>
-      <div class="flex min-w-0 items-center gap-2 px-3 py-2 text-xs">
-        <span class={`badge shrink-0 ${item.done ? "badge-warn" : "badge-muted"}`} data-testid={item.done ? "stream-done" : undefined}>{item.type}</span>
-        <code class="min-w-0 truncate text-fg-muted" title={summary}>{summary || "(empty event)"}</code>
+      <div class="min-w-0 px-3 py-2 text-xs">
+        <div class="flex min-w-0 flex-wrap items-center gap-2" data-testid="stream-event-header">
+          <span class={`badge shrink-0 ${item.done ? "badge-warn" : "badge-muted"}`} data-testid={item.done ? "stream-done" : "stream-event-type"}>{item.type}</span>
+          <EventMetadata block={item.block} compact />
+        </div>
+        <div class={`relative mt-1.5 min-w-0 ${collapsed ? "stream-event-data-gradient" : ""}`}>
+          <code
+            ref={dataRef}
+            id={dataID}
+            class={`block min-w-0 whitespace-pre-wrap break-words font-mono leading-4 text-fg-muted ${collapsed ? "overflow-hidden" : "overflow-visible"}`}
+            style={{ maxHeight: expanded ? "none" : `${collapsedEventDataHeight}px` }}
+            title={summary}
+            data-testid="stream-event-data"
+            data-collapsed={collapsed ? "true" : "false"}
+          >{data || "(empty event)"}</code>
+        </div>
+        {collapsible && (
+          <button
+            type="button"
+            class="mt-1 inline-flex cursor-pointer items-center p-0 font-medium text-accent hover:text-accent-hover"
+            aria-expanded={expanded}
+            aria-controls={dataID}
+            data-testid="stream-event-toggle"
+            onClick={() => setExpanded((value) => !value)}
+          >{expanded ? "Collapse" : "Expand"}</button>
+        )}
       </div>
     </section>
   );
