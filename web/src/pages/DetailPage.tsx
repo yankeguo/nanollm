@@ -53,12 +53,13 @@ export function DetailPage({ initial, fetchImpl }: { initial: PageData; fetchImp
             <Field label="Provider">{call.provider}{call.provider_model && <span class="subtle font-normal"> → {call.provider_model}</span>}</Field>
             <Field label="Response mode">{call.response_mode || "—"}</Field>
             <Field label="API key">{call.api_key_name || "—"}</Field>
-            <Field label="Input tokens">{formatNum(call.input_tokens)}<span class="icon-[lucide--arrow-down] dir" aria-hidden="true" /><TokenBar input={call.input_tokens} cache={call.cache_tokens} output={call.output_tokens} /></Field>
+            <Field label="Input tokens">{formatNum(call.input_tokens)}<span class="icon-[lucide--arrow-down] dir" aria-hidden="true" /></Field>
             <Field label="Output tokens">{formatNum(call.output_tokens)}<span class="icon-[lucide--arrow-up] dir" aria-hidden="true" /></Field>
             <Field label="TTFB (first body byte)">{formatMs(call.ttfb_ms)}</Field>
             <Field label="First token latency (stream)">{formatMs(call.first_token_ms)}</Field>
             <Field label="Output speed">{formatSpeed(call.output_speed)}</Field>
           </dl>
+          <TokenBar input={call.input_tokens} cache={call.cache_tokens} output={call.output_tokens} />
           {call.error && (
             <div class={`${canceled ? "notice notice-info" : "error-card"} mt-5`} role={canceled ? "status" : "alert"}>
               <span class={`${canceled ? "icon-[lucide--circle-slash]" : "icon-[lucide--triangle-alert]"} mt-0.5 shrink-0`} aria-hidden="true" />

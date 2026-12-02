@@ -549,6 +549,26 @@ describe("detail interaction and information architecture", () => {
     await act(async () => render(null, container));
   });
 
+  test("separates token composition from numeric metadata without repeating the output value", async () => {
+    const detail = { ...testDetail, request_url: "", response_url: "" };
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    await act(async () => render(<DetailPage initial={{ ...pageData("detail"), detail }} />, container));
+    const overview = container.querySelector("section[aria-label='Call overview']")!;
+    const field = (label: string) => Array.from(overview.querySelectorAll("dt")).find((item) => item.textContent === label)?.parentElement;
+    expect(field("Input tokens")?.querySelector("dd")?.textContent).toBe("10");
+    expect(field("Output tokens")?.querySelector("dd")?.textContent).toBe("5");
+    expect(field("Input tokens")?.querySelector(".tokenbar")).toBeNull();
+    const composition = overview.querySelector(".token-composition")!;
+    expect(composition.previousElementSibling?.tagName).toBe("DL");
+    expect(composition.textContent).toContain("15 total tokens");
+    expect(composition.querySelector(".token-legend-output")?.textContent).toBe("Output share33%of total tokens");
+    const visibleValues = Array.from(overview.querySelectorAll("dd, .token-legend-value strong, .token-composition > div > span")).map((item) => item.textContent);
+    expect(visibleValues.filter((value) => value === "5")).toHaveLength(1);
+    expect(composition.querySelector(".tokenbar")?.getAttribute("aria-label")).toContain("5 output (33% of 15 total tokens)");
+    await act(async () => render(null, container));
+  });
+
   test("overview exposes error, canceled, and no response states", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);

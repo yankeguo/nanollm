@@ -29,6 +29,10 @@
   --info: #126694;
   --info-soft: #e0f1fa;
   --violet: #7154b8;
+  --token-cache: #4c1d95;
+  --token-uncached: #d97706;
+  --token-output: #064e3b;
+  --token-track: #f8fafb;
   --chart-grid: #dfe7ea;
   --chart-tick: #5b6f78;
   --tooltip-bg: #17242b;
@@ -61,6 +65,10 @@
     --info: #7dd3fc;
     --info-soft: #123248;
     --violet: #c4b5fd;
+    --token-cache: #ddd6fe;
+    --token-uncached: #a16207;
+    --token-output: #6ee7b7;
+    --token-track: #1c272e;
     --chart-grid: #26353e;
     --chart-tick: #8799a2;
     --tooltip-bg: #17242b;
@@ -92,6 +100,10 @@
   --color-info: var(--info);
   --color-info-soft: var(--info-soft);
   --color-violet: var(--violet);
+  --color-token-cache: var(--token-cache);
+  --color-token-uncached: var(--token-uncached);
+  --color-token-output: var(--token-output);
+  --color-token-track: var(--token-track);
   --font-sans: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   --text-xs: 0.75rem;
@@ -372,22 +384,49 @@ body {
   }
 
   .inbar {
-    @apply mt-1.5 flex h-2 w-24 overflow-hidden rounded-full bg-edge-strong;
+    @apply mt-1.5 flex h-2.5 w-24 gap-px overflow-hidden rounded-full bg-token-track;
   }
   .inbar i {
-    @apply block h-full bg-violet;
+    @apply block h-full min-w-0;
+  }
+  .inbar-cache {
+    @apply bg-token-cache;
+  }
+  .inbar-uncached {
+    @apply bg-token-uncached;
+  }
+  .token-composition {
+    @apply mt-6 border-t border-edge pt-5;
   }
   .tokenbar {
-    @apply flex h-3 w-full min-w-32 gap-px overflow-hidden rounded-full bg-edge-strong;
+    @apply flex h-3 w-full min-w-32 gap-px overflow-hidden rounded-full bg-token-track;
   }
   .tokenbar-cache {
-    @apply h-full bg-violet;
+    @apply h-full bg-token-cache;
   }
-  .tokenbar-input {
-    @apply h-full bg-accent;
+  .tokenbar-uncached {
+    @apply h-full bg-token-uncached;
   }
   .tokenbar-output {
-    @apply h-full bg-success;
+    @apply h-full bg-token-output;
+  }
+  .token-legend {
+    @apply mt-4 grid grid-cols-1 gap-3 text-xs text-fg-muted sm:grid-cols-3;
+  }
+  .token-legend > li {
+    @apply flex min-w-0 items-start gap-2 rounded-lg bg-surface-raised px-3 py-2.5;
+  }
+  .token-legend-dot {
+    @apply mt-1 inline-block size-2.5 shrink-0 rounded-full;
+  }
+  .token-legend-content {
+    @apply min-w-0 flex-1;
+  }
+  .token-legend-value {
+    @apply flex items-baseline justify-between gap-2 font-medium text-fg;
+  }
+  .token-legend-note {
+    @apply mt-0.5 text-fg-subtle;
   }
   .sub {
     @apply mt-1 text-xs text-fg-subtle;

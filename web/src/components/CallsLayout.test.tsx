@@ -27,26 +27,35 @@ function contrast(foreground: string, background: string): number {
 }
 
 describe("Token bar CSS contract", () => {
-  test("compact and full tracks use a visible neutral color with preserved segment gaps", () => {
+  test("compact and full tracks share semantic tokens and preserve segment gaps", () => {
     for (const selector of [".inbar", ".tokenbar"]) {
       const utilities = appliedUtilities(selector);
-      expect(utilities).toContain("bg-edge-strong");
-      expect(utilities).not.toContain("bg-surface-inset");
+      expect(utilities).toContain("bg-token-track");
+      expect(utilities).toContain("gap-px");
     }
     expect(appliedUtilities(".inbar")).toContain("w-24");
-    expect(appliedUtilities(".tokenbar")).toContain("gap-px");
+    expect(appliedUtilities(".inbar")).toContain("h-2.5");
+    for (const [segment, token] of [["cache", "bg-token-cache"], ["uncached", "bg-token-uncached"], ["output", "bg-token-output"]]) {
+      for (const selector of [`.inbar-${segment}`, `.tokenbar-${segment}`]) {
+        if (segment === "output" && selector.startsWith(".inbar")) continue;
+        expect(appliedUtilities(selector)).toContain(token!);
+      }
+    }
   });
 
-  test("tracks and segments meet non-text contrast thresholds in both themes", () => {
+  test("adjacent segments and segment/track boundaries meet non-text contrast thresholds in both themes", () => {
     for (const dark of [false, true]) {
       const theme = themeVariables(dark);
       const mode = dark ? "dark" : "light";
-      const track = theme["--edge-strong"]!;
-      for (const background of [theme["--surface"]!, theme["--surface-raised"]!]) {
-        expect(contrast(track, background), `${mode} track ${track} against ${background}`).toBeGreaterThanOrEqual(1.5);
-      }
-      for (const segment of [theme["--violet"]!, theme["--accent"]!, theme["--success"]!]) {
+      const cache = theme["--token-cache"]!;
+      const uncached = theme["--token-uncached"]!;
+      const output = theme["--token-output"]!;
+      const track = theme["--token-track"]!;
+      expect(contrast(cache, uncached), `${mode} cached against uncached`).toBeGreaterThanOrEqual(3);
+      expect(contrast(uncached, output), `${mode} uncached against output`).toBeGreaterThanOrEqual(3);
+      for (const segment of [cache, uncached, output]) {
         expect(contrast(segment, track), `${mode} segment ${segment} against ${track}`).toBeGreaterThanOrEqual(3);
+        expect(contrast(segment, theme["--surface"]!), `${mode} segment ${segment} against surface`).toBeGreaterThanOrEqual(3);
       }
     }
   });

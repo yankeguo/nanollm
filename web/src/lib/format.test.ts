@@ -135,14 +135,28 @@ describe("TokenBar", () => {
       container = document.createElement("div");
       document.body.appendChild(container);
       render(TokenBar({ input, cache }), container);
-      const segment = container.querySelector<HTMLElement>(".inbar i");
+      const segment = container.querySelector<HTMLElement>(".inbar-cache");
       if (width === null) expect(segment).toBeNull();
       else expect(segment?.style.width).toBe(width);
       expect(container.querySelector(".sub")?.textContent).toBe(caption);
     });
   }
 
-  test("compact bar owns right alignment while the full bar keeps its left-aligned detail layout", () => {
+  test("compact bar colors cached and uncached segments with accurate labels and titles", () => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    render(TokenBar({ input: 100, cache: 62 }), container);
+    expect(container.querySelector<HTMLElement>(".inbar-cache")?.style.width).toBe("62%");
+    expect(container.querySelector<HTMLElement>(".inbar-uncached")?.style.width).toBe("38%");
+    expect(container.querySelector(".inbar-cache")?.getAttribute("title")).toBe("Cached input: 62 (62%)");
+    expect(container.querySelector(".inbar-uncached")?.getAttribute("title")).toBe("Uncached input: 38 (38%)");
+    const bar = container.querySelector(".inbar");
+    expect(bar?.getAttribute("role")).toBe("img");
+    expect(bar?.getAttribute("aria-label")).toBe("62 cached (62%), 38 uncached (38%) of 100 input tokens");
+    expect(bar?.getAttribute("title")).toBe(bar?.getAttribute("aria-label"));
+  });
+
+  test("compact bar owns right alignment while the full bar owns the composition layout", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     render(TokenBar({ input: 100, cache: 62 }), container);
@@ -154,10 +168,11 @@ describe("TokenBar", () => {
     expect(compact?.querySelector(":scope > .sub")).not.toBeNull();
 
     render(TokenBar({ input: 100, cache: 62, output: 38 }), container);
-    const full = container.querySelector(".tokenbar")?.parentElement;
-    expect(full?.classList.contains("mt-3")).toBe(true);
+    const full = container.querySelector(".token-composition");
+    expect(full?.classList.contains("token-composition")).toBe(true);
     expect(full?.classList.contains("items-end")).toBe(false);
     expect(full?.querySelector("ul[aria-label='Token breakdown']")?.classList.contains("justify-end")).toBe(false);
+    expect(full?.textContent).toContain("138 total tokens");
   });
 
   test("full bar preserves total-normalized widths and shows input/output percentages", () => {
@@ -165,12 +180,14 @@ describe("TokenBar", () => {
     document.body.appendChild(container);
     render(TokenBar({ input: 100, cache: 62, output: 38 }), container);
     expect(container.querySelector<HTMLElement>(".tokenbar-cache")?.style.width).toBe(`${(62 / 138) * 100}%`);
-    expect(container.querySelector<HTMLElement>(".tokenbar-input")?.style.width).toBe(`${(38 / 138) * 100}%`);
+    expect(container.querySelector<HTMLElement>(".tokenbar-uncached")?.style.width).toBe(`${(38 / 138) * 100}%`);
     expect(container.querySelector<HTMLElement>(".tokenbar-output")?.style.width).toBe(`${(38 / 138) * 100}%`);
     const legend = container.querySelector("ul[aria-label='Token breakdown']");
-    expect(legend?.textContent).toContain("62 cached (62%)");
-    expect(legend?.textContent).toContain("38 uncached (38%)");
-    expect(legend?.textContent).toContain("38 output (27%)");
+    expect(legend?.textContent).toContain("Cached input62");
+    expect(legend?.textContent).toContain("62% of input");
+    expect(legend?.textContent).toContain("Uncached input38");
+    expect(legend?.textContent).toContain("38% of input");
+    expect(legend?.querySelector(".token-legend-output")?.textContent).toBe("Output share27%of total tokens");
     const bar = container.querySelector(".tokenbar");
     expect(bar?.getAttribute("role")).toBe("img");
     expect(bar?.getAttribute("title")).toBe(bar?.getAttribute("aria-label"));
@@ -184,8 +201,9 @@ describe("TokenBar", () => {
     document.body.appendChild(container);
     render(TokenBar({ input: 100, cache: 0, output: 20 }), container);
     expect(container.querySelector(".tokenbar-cache")).toBeNull();
-    expect(container.querySelector(".tokenbar-input")).not.toBeNull();
+    expect(container.querySelector(".tokenbar-uncached")).not.toBeNull();
     expect(container.querySelector(".tokenbar-output")).not.toBeNull();
-    expect(container.querySelector("ul")?.textContent).toContain("0 cached (0%)");
+    expect(container.querySelector("ul")?.textContent).toContain("Cached input0");
+    expect(container.querySelector("ul")?.textContent).toContain("0% of input");
   });
 });
