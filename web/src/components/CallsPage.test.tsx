@@ -132,7 +132,13 @@ describe("Calls filters", () => {
       expect(fetchMock).toHaveBeenCalledTimes(0);
       expect(pushState).toHaveBeenCalledTimes(0);
       expect(container.querySelector("h2")?.textContent).toContain("Calls");
-      expect(container.textContent).toContain("1,000 calls in this filter window");
+      expect(container.querySelector("h2")?.textContent).toContain("1 on this page");
+      const filterTotal = container.querySelector("[data-testid='filter-window-total']");
+      expect(filterTotal?.textContent).toBe(" · 1,000 calls in this filter window");
+      expect(filterTotal?.parentElement?.textContent).toContain("Use j / k to move");
+      expect(filterTotal?.parentElement?.classList.contains("text-fg-subtle")).toBe(true);
+      expect(container.querySelector("section[aria-label='Call records'] .notice-info")).toBeNull();
+      expect(container.textContent).not.toContain("Numbered jumps are bounded");
       expect(container.querySelectorAll("nav[aria-label='Calls pages'] a[aria-current='page']")).toHaveLength(2);
       const pagers = container.querySelectorAll("nav[aria-label='Calls pages']");
       expect(pagers).toHaveLength(2);
@@ -177,6 +183,22 @@ describe("Calls filters", () => {
     expect(pagers[0]!.compareDocumentPosition(tableScroll)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(tableScroll.compareDocumentPosition(pagers[1]!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(tableScroll.classList.contains("max-h-[72vh]")).toBe(false);
+  });
+
+  test("omits the filter total and developer notice in cursor mode or when the total is invalid", async () => {
+    const initial = callsPage();
+    for (const calls of [
+      { page: 0, total: 0 },
+      { page: 1, total: Number.NaN },
+      { page: 1, total: Number.POSITIVE_INFINITY },
+      { page: 1, total: -1 },
+    ]) {
+      initial.calls = { ...initial.calls!, ...calls };
+      await act(async () => render(<CallsPage initial={initial} />, container));
+      expect(container.querySelector("[data-testid='filter-window-total']")).toBeNull();
+      expect(container.querySelector("section[aria-label='Call records'] .notice-info")).toBeNull();
+      expect(container.textContent).not.toContain("Deep history uses efficient");
+    }
   });
 
   test("cursor links preserve filters and popstate restores the prior cursor", async () => {

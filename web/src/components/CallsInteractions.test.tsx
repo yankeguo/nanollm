@@ -30,6 +30,7 @@ describe("Calls states and keyboard interactions", () => {
     expect(container.querySelector("[data-testid='empty-state']")?.textContent).toContain("No calls in this range");
     expect(container.textContent).toContain("Send an OpenAI- or Anthropic-compatible request");
     expect(container.querySelector("section.card")).not.toBeNull();
+    expect(container.querySelector("[data-testid='filter-window-total']")?.textContent).toBe(" · 0 calls in this filter window");
     expect(container.querySelector("button.btn-outline-secondary")?.textContent).toContain("Reset filters");
     expect(container.textContent).not.toContain("Page 1 of");
   });

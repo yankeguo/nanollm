@@ -171,13 +171,15 @@ export function CallsTable({ calls, navigate, loading = false }: { calls: CallsD
     return () => window.removeEventListener("keydown", keyboard);
   }, [active, filtered, query]);
 
+  const hasFilterTotal = calls.page > 0 && Number.isFinite(calls.total) && calls.total >= 0;
+
   return (
     <section class="card" aria-label="Call records">
       <div class="card-body p-4 sm:p-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="card-title">Calls <span class="rounded-md bg-surface-raised px-2 py-0.5 text-xs font-normal text-fg-subtle">{filtered.length} on this page</span></h2>
-            <p class="mt-1 text-xs text-fg-subtle">Use j / k to move, Enter to open, and / to search this page.</p>
+            <p class="mt-1 text-xs text-fg-subtle">Use j / k to move, Enter to open, and / to search this page{hasFilterTotal && <span data-testid="filter-window-total"> · {calls.total.toLocaleString("en-US")} calls in this filter window</span>}</p>
           </div>
           <label class="relative block w-full sm:w-72">
             <span class="sr-only">Search calls on this page</span>
@@ -185,10 +187,6 @@ export function CallsTable({ calls, navigate, loading = false }: { calls: CallsD
             <input ref={search} id="calls-search" class="input input-sm pl-9 pr-9" type="search" placeholder="Filter this page…" value={query} onInput={(event) => setQuery(event.currentTarget.value)} />
             <kbd class="pointer-events-none absolute top-1.5 right-2 rounded border border-edge bg-surface-raised px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle">/</kbd>
           </label>
-        </div>
-        <div class="notice notice-info mt-4" role="note">
-          <span class="icon-[lucide--info] mt-0.5 shrink-0" />
-          <span>{calls.page > 0 ? `${calls.total.toLocaleString("en-US")} calls in this filter window. Numbered jumps are bounded near both ends; existing cursor links remain available for deep history.` : "Deep history uses efficient Newer / Older cursor navigation without a total-row count."}</span>
         </div>
         <Pager calls={calls} navigate={navigate} />
         {loading ? (
