@@ -20,7 +20,7 @@
 - **附件签名失效**：确认浏览器收到的 host/path 与签名时完全一致，不要签后替换 host 或改写 path；同时检查 TTL。public base 模式签名的是精确 base+key，不会补 bucket。
 - **普通 CDN 返回 403 且 `public_read=false`**：普通 CDN 不会验证 SigV4；公开 CDN 应改为 `public_read=true` 并正确配置公开访问与 origin，或将 base 换成支持精确 URL 签名的 S3 兼容端点。
 - **公开直链 403**：`public_read=true` 不会自动开放 bucket 或 CDN；public endpoint 直链需公开读策略，CDN 直链需 CDN 公开访问及正确的 origin 权限。
-- **bucket 路径缺失或重复**：base 模式不自动添加 bucket，public endpoint 模式才按 path-style/virtual-host 做 bucket 寻址；检查 base 路径及 CDN origin/path 映射。virtual-host 的 `public_endpoint` 若已以 `<bucket>.` 开头，会在启动时被拒绝；bucket 只应出现在 `public_base_url` 中，path-style 模式才需要把 bucket 保留在 endpoint（通常体现在路径而非 host）。
+- **bucket 路径缺失或重复**：base 模式不自动添加 bucket，public endpoint 模式才按 path-style/virtual-host 做 bucket 寻址；检查 base 路径及 CDN origin/path 映射。virtual-host 的 `public_endpoint` 若已以 `<bucket>.` 开头，会在启动时被拒绝；需要 bucket host 时应把完整 host 放进 `public_base_url`，而 `public_endpoint` 始终保持服务 endpoint。path-style 下 bucket 由 SDK 加入对象 URL 路径，不是要求把 bucket 手工写进 endpoint。
 - **host 中 bucket 重复并报 `ERR_CERT_COMMON_NAME_INVALID`**：浏览器 URL 出现了 `<bucket>.<bucket>.<endpoint>`。把 `public_endpoint` 改为服务 endpoint（腾讯云 COS 为 `https://cos.<region>.myqcloud.com`），或把完整 bucket host 放进 `public_base_url`；启动校验会拒绝该错误配置。
 - **浏览器无法访问继承的附件 URL**：不要依赖仅内网可达的 `S3_ENDPOINT`，显式设置完整独立的 `S3_PUBLIC_ENDPOINT` 或 `S3_PUBLIC_BASE_URL`。
 - **lifecycle 后 MySQL 行仍在**：这是预期行为，provider 只清理对象，不清理索引。

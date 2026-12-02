@@ -129,7 +129,7 @@ If neither the provider nor the browser-facing CDN can supply the required CORS 
 
 ## Production environment checklist
 
-The following generic example uses placeholders only. MySQL, admin, incoming API keys, and upstream credentials remain in the mounted YAML file. The MySQL account needs connection/read/write privileges plus the `llm_call_index` **AutoMigrate/ALTER privileges**; an existing-table type/precision change is not zero-downtime (see the migration warning above). Create the bucket in advance and grant the runtime credentials **PutObject, GetObject, and HeadObject** on the configured prefix. The server must reach `S3_ENDPOINT`, while an admin browser must reach the selected public endpoint/base; direct bodies additionally require its CORS response. Lifecycle administration is a separate permission from runtime Put/Get/Head.
+The following generic example uses placeholders only. MySQL, admin, incoming API keys, and upstream credentials remain in the mounted YAML file. The MySQL account needs connection/read/write privileges plus the `llm_call_index` **AutoMigrate/ALTER privileges**; an existing-table type/precision change is not zero-downtime (see the [upgrade and legacy-table boundary](storage.md#upgrade-and-legacy-table-boundary)). Create the bucket in advance and grant the runtime credentials **PutObject, GetObject, and HeadObject** on the configured prefix. The server must reach `S3_ENDPOINT`, while an admin browser must reach the selected public endpoint/base; direct bodies additionally require its CORS response. Lifecycle administration is a separate permission from runtime Put/Get/Head.
 
 ```bash
 NANOLLM_CONFIG=/config.yaml
