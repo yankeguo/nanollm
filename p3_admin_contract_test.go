@@ -52,18 +52,19 @@ func TestP3AdminConditionalHSTS(t *testing.T) {
 		name string
 		host string
 		tls  bool
-		xfp  string
+		xfp  []string
 		want string
 	}{
 		{name: "direct TLS", host: "admin.example.com", tls: true, want: "max-age=31536000"},
-		{name: "forwarded HTTPS", host: "admin.example.com", xfp: "https", want: "max-age=31536000"},
-		{name: "forwarded HTTPS case insensitive", host: "admin.example.com", xfp: "HTTPS", want: "max-age=31536000"},
+		{name: "forwarded HTTPS", host: "admin.example.com", xfp: []string{"https"}, want: "max-age=31536000"},
+		{name: "forwarded HTTPS case insensitive", host: "admin.example.com", xfp: []string{"HTTPS"}, want: "max-age=31536000"},
 		{name: "plain HTTP", host: "admin.example.com"},
-		{name: "ambiguous forwarded proto", host: "admin.example.com", xfp: "https, http"},
+		{name: "ambiguous forwarded proto", host: "admin.example.com", xfp: []string{"https, http"}},
+		{name: "duplicate forwarded proto headers", host: "admin.example.com", xfp: []string{"https", "http"}},
 		{name: "localhost TLS", host: "localhost:8443", tls: true},
-		{name: "localhost subdomain", host: "admin.localhost", xfp: "https"},
+		{name: "localhost subdomain", host: "admin.localhost", xfp: []string{"https"}},
 		{name: "IPv4 loopback", host: "127.0.0.1:8443", tls: true},
-		{name: "IPv6 loopback", host: "[::1]:8443", xfp: "https"},
+		{name: "IPv6 loopback", host: "[::1]:8443", xfp: []string{"https"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,8 +72,8 @@ func TestP3AdminConditionalHSTS(t *testing.T) {
 			if tc.tls {
 				req.TLS = &tls.ConnectionState{}
 			}
-			if tc.xfp != "" {
-				req.Header.Set("X-Forwarded-Proto", tc.xfp)
+			for _, v := range tc.xfp {
+				req.Header.Add("X-Forwarded-Proto", v)
 			}
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)

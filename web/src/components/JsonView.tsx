@@ -50,6 +50,9 @@ function FormattedJson({ text }: { text: string }) {
 
 export function JsonView({ text }: { text: string }) {
   const [showFull, setShowFull] = useState(false);
+  useEffect(() => {
+    setShowFull(false);
+  }, [text]);
   const bytes = useMemo(() => textByteLength(text), [text]);
   const overLimit = bytes > detailPreviewLimit;
   const parsed = useMemo(() => {
@@ -63,10 +66,10 @@ export function JsonView({ text }: { text: string }) {
   }, [text, overLimit, showFull]);
 
   if (overLimit && !showFull) return <PlainTextView text={text} onExpand={() => setShowFull(true)} />;
-  if (!parsed.valid) return <PlainTextView key={showFull ? "full" : "preview"} text={text} defaultExpanded={showFull} />;
+  if (!parsed.valid) return <PlainTextView key={showFull ? "full" : "preview"} text={text} defaultExpanded={showFull} onCollapse={overLimit ? () => setShowFull(false) : undefined} />;
 
   return (
-    <div class="group/code relative" data-testid="json-view">
+    <div class="relative" data-testid="json-view">
       <FormattedJson text={parsed.formatted} />
       <CopyButton text={text} />
       {overLimit && (

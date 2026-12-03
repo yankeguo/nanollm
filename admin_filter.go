@@ -113,9 +113,9 @@ func deriveAdminBucket(from, to time.Time) string {
 }
 
 func parseOutcome(s string) string {
-	switch strings.TrimSpace(s) {
+	switch v := strings.TrimSpace(s); v {
 	case "ok", "error", "canceled", "no_response":
-		return s
+		return v
 	default:
 		return ""
 	}
@@ -167,7 +167,7 @@ func (f adminFilter) window() adminWindow {
 	return adminWindow{Range: f.Range, Bucket: f.Bucket, From: f.From, To: f.To}
 }
 
-func (f adminFilter) values(_ string) url.Values {
+func (f adminFilter) values() url.Values {
 	v := url.Values{}
 	if f.Range != "" && f.Range != defaultAdminRange {
 		v.Set("range", f.Range)
@@ -198,8 +198,8 @@ func (f adminFilter) values(_ string) url.Values {
 	return v
 }
 
-func (f adminFilter) path(kind, base string) string {
-	enc := f.values(kind).Encode()
+func (f adminFilter) path(base string) string {
+	enc := f.values().Encode()
 	if enc == "" {
 		return base
 	}
@@ -283,7 +283,7 @@ func mergeOption(opts []string, extra string) []string {
 // an exclusive ULID keyset cursor. before moves to older IDs; after moves to
 // newer IDs. Empty cursors identify the newest page.
 func callsCursorURL(f adminFilter, before, after string) string {
-	v := f.values("calls")
+	v := f.values()
 	if before != "" {
 		v.Set("before", before)
 	}
@@ -300,7 +300,7 @@ func callsCursorURL(f adminFilter, before, after string) string {
 // callsPageURL preserves the complete filter window while replacing cursor
 // navigation with a one-based numeric page.
 func callsPageURL(f adminFilter, page int64) string {
-	v := f.values("calls")
+	v := f.values()
 	v.Set("page", strconv.FormatInt(page, 10))
 	return "/calls?" + v.Encode()
 }

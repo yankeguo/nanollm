@@ -132,6 +132,7 @@ If neither the provider nor the browser-facing CDN can supply the required CORS 
 The following generic example uses placeholders only. MySQL, admin, incoming API keys, and upstream credentials remain in the mounted YAML file. The MySQL account needs connection/read/write privileges plus the `llm_call_index` **AutoMigrate/ALTER privileges**; an existing-table type/precision change is not zero-downtime (see the [upgrade and legacy-table boundary](storage.md#upgrade-and-legacy-table-boundary)). Create the bucket in advance and grant the runtime credentials **PutObject, GetObject, and HeadObject** on the configured prefix. The server must reach `S3_ENDPOINT`, while an admin browser must reach the selected public endpoint/base; direct bodies additionally require its CORS response. Lifecycle administration is a separate permission from runtime Put/Get/Head.
 
 ```bash
+# Default in the official Docker image (ENV NANOLLM_CONFIG=/config.yaml)
 NANOLLM_CONFIG=/config.yaml
 NANOLLM_LISTEN=:8080
 
@@ -191,7 +192,7 @@ S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm
 ```
 
-Replace both endpoints and the bucket with actual values. The public endpoint may differ in scheme, host, port, and path, but it must be browser-reachable, accept SigV4 for the exact public host/path and configured bucket-addressing mode, and return COS CORS headers for the admin origin on direct body GET/HEAD requests. nanollm signs through this public client directly; it does not sign the internal URL and rewrite it. The internal-only endpoint does not need browser CORS because browsers use the public one.
+Replace both endpoints and the bucket with actual values. The public endpoint may differ in scheme, host, port, and path, but it must be browser-reachable, accept SigV4 for the exact public host/path and configured bucket-addressing mode, and return COS CORS headers for the admin origin on direct body GET requests. nanollm signs through this public client directly; it does not sign the internal URL and rewrite it. The internal-only endpoint does not need browser CORS because browsers use the public one.
 
 ## Typical deployment 3: Cloudflare R2 or Tencent CDN with an exact public base
 

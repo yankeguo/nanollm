@@ -40,11 +40,11 @@ type usageChart struct {
 	OutputSpeed []float64 `json:"output_speed"`
 }
 
-func (s *Server) requireDB(w http.ResponseWriter) bool {
+func (s *Server) requireDB(w http.ResponseWriter, r *http.Request) bool {
 	if s.DB != nil {
 		return true
 	}
-	http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+	writeAdminError(w, r, http.StatusServiceUnavailable, "database unavailable")
 	return false
 }
 
@@ -59,7 +59,7 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		s.renderAdmin(w, r, page)
 	case http.MethodPost:
 		if err := r.ParseForm(); err != nil {
-			http.Error(w, "bad form", http.StatusBadRequest)
+			writeAdminError(w, r, http.StatusBadRequest, "bad form")
 			return
 		}
 		// Serialize the memory-hard derivation independently of the failed-response
@@ -82,14 +82,14 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 				page.LoginError = "invalid username or password"
 				s.renderAdminStatus(w, r, page, http.StatusUnauthorized)
 			default:
-				http.Error(w, "too many failed login attempts", http.StatusTooManyRequests)
+				writeAdminError(w, r, http.StatusTooManyRequests, "too many failed login attempts")
 			}
 			return
 		}
 		s.setAdminCookie(w, r)
 		http.Redirect(w, r, "/usage", http.StatusFound)
 	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		writeAdminError(w, r, http.StatusMethodNotAllowed, "method not allowed")
 	}
 }
 
@@ -99,7 +99,7 @@ func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !adminLogoutSameOrigin(r) {
-		http.Error(w, "cross-site logout rejected", http.StatusForbidden)
+		writeAdminError(w, r, http.StatusForbidden, "cross-site logout rejected")
 		return
 	}
 	s.clearAdminCookie(w, r)
@@ -107,26 +107,26 @@ func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminUsage(w http.ResponseWriter, r *http.Request) {
-	if !s.requireDB(w) {
+	if !s.requireDB(w, r) {
 		return
 	}
 	f := parseAdminFilter(r.URL.Query(), time.Now().UTC(), "usage")
 	series, err := queryUsageSeries(s.DB, f)
 	if err != nil {
 		log.Println("admin usage series:", err)
-		http.Error(w, "query failed", http.StatusInternalServerError)
+		writeAdminError(w, r, http.StatusInternalServerError, "query failed")
 		return
 	}
 	totals, err := queryUsageTotals(s.DB, f)
 	if err != nil {
 		log.Println("admin usage totals:", err)
-		http.Error(w, "query failed", http.StatusInternalServerError)
+		writeAdminError(w, r, http.StatusInternalServerError, "query failed")
 		return
 	}
 	opts, err := queryFilterOptions(s.DB, f)
 	if err != nil {
 		log.Println("admin usage options:", err)
-		http.Error(w, "query failed", http.StatusInternalServerError)
+		writeAdminError(w, r, http.StatusInternalServerError, "query failed")
 		return
 	}
 	chartSeries := series
@@ -162,7 +162,7 @@ func (s *Server) handleAdminUsage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
-	if !s.requireDB(w) {
+	if !s.requireDB(w, r) {
 		return
 	}
 	q := r.URL.Query()
@@ -204,7 +204,7 @@ func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
 	var prev, next string
 	var total, totalPages int64
 	var err error
-	lv := f.values("calls")
+	lv := f.values()
 	if numeric {
 		rows, total, totalPages, err = listCallsPage(s.DB, f, page, adminPageSize)
 		if err == nil {
@@ -262,13 +262,13 @@ func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		log.Println("admin calls:", err)
-		http.Error(w, "query failed", http.StatusInternalServerError)
+		writeAdminError(w, r, http.StatusInternalServerError, "query failed")
 		return
 	}
 	opts, err := queryFilterOptions(s.DB, f)
 	if err != nil {
 		log.Println("admin calls options:", err)
-		http.Error(w, "query failed", http.StatusInternalServerError)
+		writeAdminError(w, r, http.StatusInternalServerError, "query failed")
 		return
 	}
 	detailQuery := lv.Encode()
@@ -297,8 +297,19 @@ func (s *Server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
 	s.renderAdmin(w, r, data)
 }
 
+func parseDetailCursor(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	if _, err := ulid.ParseStrict(v); err != nil {
+		return ""
+	}
+	return v
+}
+
 func (s *Server) handleAdminCall(w http.ResponseWriter, r *http.Request) {
-	if !s.requireDB(w) {
+	if !s.requireDB(w, r) {
 		return
 	}
 	detail, ok := s.loadAdminCallDetail(w, r)
@@ -307,9 +318,13 @@ func (s *Server) handleAdminCall(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	f := parseAdminFilter(q, time.Now().UTC(), "calls")
-	detail.BackURL = callsCursorURL(f, q.Get("before"), q.Get("after"))
-	if q.Get("before") == "" && q.Get("after") == "" && q.Has("page") {
-		if page, err := strconv.ParseInt(q.Get("page"), 10, 64); err == nil && page > 0 {
+	before, after := parseDetailCursor(q.Get("before")), parseDetailCursor(q.Get("after"))
+	if before != "" && after != "" {
+		before, after = "", ""
+	}
+	detail.BackURL = callsCursorURL(f, before, after)
+	if before == "" && after == "" && q.Has("page") {
+		if page, err := strconv.ParseInt(strings.TrimSpace(q.Get("page")), 10, 64); err == nil && page > 0 {
 			detail.BackURL = callsPageURL(f, page)
 		}
 	}

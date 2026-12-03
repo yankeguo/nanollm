@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strings"
 )
 
 const (
@@ -132,12 +131,8 @@ func reencodesLosslessly(jsonDoc []byte, decoded string) bool {
 // the magic is treated as stale metadata and the bytes are returned untouched;
 // some S3-compatible stores and migration tools leave a decompressed body under
 // an old Content-Encoding header.
-func DecompressDetail(raw []byte, contentEncoding string) (body []byte, gzipped bool, err error) {
-	headerGzip := strings.Contains(strings.ToLower(contentEncoding), "gzip")
+func DecompressDetail(raw []byte, _ string) (body []byte, gzipped bool, err error) {
 	magicGzip := len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b
-	if !headerGzip && !magicGzip {
-		return raw, false, nil
-	}
 	if !magicGzip {
 		return raw, false, nil
 	}

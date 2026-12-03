@@ -203,4 +203,29 @@ describe("WindowFilter segmented control", () => {
     expect(container.querySelectorAll("button[role='radio'][tabindex='0']")).toHaveLength(1);
     expect(navigate).toHaveBeenCalledTimes(2);
   });
+
+  test("changing timezone converts edited from/to values instead of resetting to server props", async () => {
+    const navigate = mock(() => undefined);
+    await mount(navigate, "custom", "/usage", {
+      tz: "Asia/Shanghai",
+      tz_explicit: true,
+      from_rfc: "2026-01-01T00:00:00Z",
+      to_rfc: "2026-01-02T00:00:00Z",
+    });
+    const fromInput = container.querySelector<HTMLInputElement>("input[aria-label='From']")!;
+    const toInput = container.querySelector<HTMLInputElement>("input[aria-label='To']")!;
+    const tzSelect = container.querySelector<HTMLSelectElement>("select[aria-label='Timezone']")!;
+    await act(async () => {
+      fromInput.value = "2026-06-01T12:00";
+      fromInput.dispatchEvent(new Event("input", { bubbles: true }));
+      toInput.value = "2026-06-02T12:00";
+      toInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      tzSelect.value = "UTC";
+      tzSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(fromInput.value).toBe("2026-06-01T04:00");
+    expect(toInput.value).toBe("2026-06-02T04:00");
+  });
 });

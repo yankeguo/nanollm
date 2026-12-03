@@ -864,3 +864,27 @@ func TestCopySSEMarkerThenCopyError(t *testing.T) {
 	require.False(t, sawError)
 	require.Equal(t, int64(2), u.Output)
 }
+
+func TestCopySSEEventErrorSuppressesFirstTokenOnPayload(t *testing.T) {
+	body := "event: error\n" +
+		"data: {\"message\":\"upstream overloaded\"}\n\n" +
+		"data: [DONE]\n\n"
+	var dst bytes.Buffer
+	_, firstToken, completedAt, sawError, err := copySSE(&dst, nil, bytes.NewBufferString(body), 0)
+	require.NoError(t, err)
+	require.Equal(t, body, dst.String())
+	require.True(t, firstToken.IsZero(), "event: error payload must not record firstToken")
+	require.False(t, completedAt.IsZero())
+	require.True(t, sawError)
+}
+
+func TestParseUsageJSONReaderLongUnknownKeyAndTrailingData(t *testing.T) {
+	longKey := strings.Repeat("x", maxUsageJSONKeyBytes+50)
+	body := `{"` + longKey + `":"ignored","usage":{"prompt_tokens":12,"completion_tokens":8}}`
+	got := parseUsageJSONReader(strings.NewReader(body))
+	require.Equal(t, int64(12), got.Input)
+	require.Equal(t, int64(8), got.Output)
+
+	trailing := `{"usage":{"prompt_tokens":12,"completion_tokens":8}} trailing`
+	require.Equal(t, tokenUsage{}, parseUsageJSONReader(strings.NewReader(trailing)))
+}

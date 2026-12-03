@@ -16,6 +16,7 @@
 ### 通用生产 env 清单
 
 ```bash
+# 官方镜像已默认设置 ENV NANOLLM_CONFIG=/config.yaml
 NANOLLM_CONFIG=/config.yaml
 NANOLLM_LISTEN=:8080
 
@@ -82,7 +83,7 @@ S3_GZIP_THRESHOLD=1048576
 S3_PREFIX=nanollm
 ```
 
-将两个 endpoint 和 bucket 替换为实际值。public endpoint 的 scheme、host、port、path 均可与内部 endpoint 完全不同，但必须能从浏览器访问，接受精确公网 host/path 及所选 bucket 寻址方式的 SigV4，并对正文 GET/HEAD 返回允许管理端 origin 的 COS CORS 头。nanollm 直接通过 public client 签名，不会先签内网 URL 再改写。纯内网 endpoint 不需要浏览器 CORS，因为浏览器只访问 public endpoint。
+将两个 endpoint 和 bucket 替换为实际值。public endpoint 的 scheme、host、port、path 均可与内部 endpoint 完全不同，但必须能从浏览器访问，接受精确公网 host/path 及所选 bucket 寻址方式的 SigV4，并对正文 GET 请求返回允许管理端 origin 的 COS CORS 头。nanollm 直接通过 public client 签名，不会先签内网 URL 再改写。纯内网 endpoint 不需要浏览器 CORS，因为浏览器只访问 public endpoint。
 
 ### 典型部署三：Cloudflare R2 或腾讯 CDN + public base
 

@@ -1,4 +1,4 @@
-import { deltasFor } from "./streamMerge";
+import { deltasFor, isRecord } from "./streamMerge";
 import type { MergeableEvent } from "./streamMerge";
 
 export const streamCategories = [
@@ -11,10 +11,6 @@ export const streamCategories = [
 
 export type StreamCategory = typeof streamCategories[number]["key"];
 export type StreamCategoryCounts = Record<StreamCategory, number>;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 export function streamCategory(event: MergeableEvent, protocol: string): StreamCategory {
   const deltas = deltasFor(event, protocol);

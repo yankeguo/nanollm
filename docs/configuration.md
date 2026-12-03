@@ -154,7 +154,8 @@ Rules:
 - A partially enabled or invalid S3 configuration is a startup error, not index-only mode; see [S3 configuration](#s3-configuration).
 - `config.yaml` is gitignored; commit `config.example.yaml` only.
 
-See `config.example.yaml` for additional provider examples.
+- See [config.example.yaml](../config.example.yaml) for additional provider examples.
+- `public_base_url`, `public_endpoint`, and `endpoint` must be complete `http`/`https` URLs without embedded credentials, query/fragment components, non-ASCII hosts (use IDNA), alternate `RawPath` encodings, or `.`/`..` path segments.
 
 ### Admin password hashes
 
@@ -168,7 +169,7 @@ echo 'my-password' | go run ./scripts/gen-admin-password
 echo 'my-password' | go run ./scripts/gen-admin-password -verify '$scrypt$ln=15,r=8,p=1$<salt>$<hash>'
 ```
 
-The output format is `$scrypt$ln=15,r=8,p=1$<salt-base64>$<hash-base64>`, using unpadded standard base64, a 16-byte random salt, and a 32-byte derived key. Empty passwords and passwords over 1024 bytes are rejected. Parsing is strict and rejects malformed encodings plus `ln > 20`, `r > 32`, or `p > 16` before key derivation. The legacy `admin.password` key fails startup with migration instructions, even when empty.
+The output format is `$scrypt$ln=15,r=8,p=1$<salt-base64>$<hash-base64>`, using unpadded standard base64, a 16-byte random salt, and a 32-byte derived key. Empty passwords and passwords over 1024 bytes are rejected. Parsing is strict and rejects malformed encodings plus `ln < 1` or `ln > 20`, `r < 1` or `r > 32`, or `p < 1` or `p > 16` before key derivation. The legacy `admin.password` key fails startup with migration instructions, even when empty.
 
 The generator defaults to `N=2^15` (`ln=15`), `r=8`, `p=1`, which uses about 32 MiB per derivation. OWASP recommends the stronger `N=2^17` for new password storage; the lower default is a deliberate memory/CPU balance for this single-admin login endpoint. A separate global scrypt slot serializes password verification to at most one derivation per server. After verification, failed responses use the existing 1-second global failure slot and immediately throttle additional failures; successful logins can still complete while a failure sleeps.
 
@@ -206,7 +207,7 @@ Generic variables (including the two S3-only additions `S3_PREFIX` and `S3_GZIP_
 | `S3_PREFIX` | `s3.prefix` |
 | `S3_GZIP_THRESHOLD` | `s3.gzip_threshold`; non-negative byte count |
 
-Only the **`S3_DETAIL_PROXY` environment variable** is non-enabling by itself. In contrast, any non-null YAML **`s3:` mapping enables S3**, including a mapping containing only `detail_proxy: true`; such an incomplete mapping fails startup validation rather than selecting index-only mode.
+Among generic `S3_*` and vendor (`COS_*`/`OSS_*`/`MINIO_*`) variables, only the **`S3_DETAIL_PROXY` environment variable** is non-enabling by itself (`AWS_*` ambient variables are also non-enabling on their own; see below). In contrast, any non-null YAML **`s3:` mapping enables S3**, including a mapping containing only `detail_proxy: true`; such an incomplete mapping fails startup validation rather than selecting index-only mode.
 
 Vendor aliases are:
 

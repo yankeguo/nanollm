@@ -246,7 +246,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if tw.wrote {
 			return
 		}
-		if err == nil || errors.Is(err, context.Canceled) {
+		if err == nil || errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
 			return
 		}
 		if isCatastrophic(err, 0) {
@@ -289,7 +289,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 		rec.ProviderModel = meta.Model
 	}
 
-	payload, err := rewriteRequest(meta.Body, providerModel, meta.Stream, p.InjectStreamUsage)
+	payload, err := rewriteMetaRequest(meta, providerModel, p.InjectStreamUsage)
 	if err != nil {
 		rec.HTTPStatus = http.StatusBadRequest
 		rec.Error = err.Error()
@@ -322,6 +322,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 	sentAt := time.Now()
 	resp, err := p.client().Do(req)
 	if err != nil {
+		if errors.Is(r.Context().Err(), context.Canceled) {
+			err = context.Canceled
+		}
 		rec.Error = copyErrText(err)
 		p.logCall(rec)
 		return err
@@ -340,13 +343,18 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, meta *requestMet
 	bodyReader := &firstReadReader{r: resp.Body}
 
 	if isCatastrophic(nil, resp.StatusCode) {
-		body, _ := io.ReadAll(io.LimitReader(bodyReader, maxStatusBlob))
+		body, readErr := io.ReadAll(io.LimitReader(bodyReader, maxStatusBlob))
 		first, size := bodyReader.snapshot()
 		if !first.IsZero() {
 			rec.TTFBMs = max(1, first.Sub(sentAt).Milliseconds())
 		}
 		rec.ResponseJSON = body
 		rec.ResponseSize = size
+		if errors.Is(r.Context().Err(), context.Canceled) || isClientDisconnect(readErr) {
+			rec.Error = errCanceled
+			p.logCall(rec)
+			return context.Canceled
+		}
 		rec.Error = "upstream status " + resp.Status
 		p.logCall(rec)
 		return fmt.Errorf("upstream status %s", resp.Status)
@@ -564,7 +572,7 @@ func isNDJSON(contentType string) bool {
 }
 
 // responseIsSSE reports whether the upstream body should be copied as SSE
-// (keepalive comments, line-scanned usage, JSON-string call-log wrapping).
+// (keepalive comments, line-scanned usage, raw transcript archive).
 // stream=true JSON errors must stay JSON: comments would corrupt them.
 func responseIsSSE(stream bool, contentType string) bool {
 	if isSSE(contentType) {

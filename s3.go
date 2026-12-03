@@ -51,8 +51,9 @@ type ObjectStore struct {
 
 // NewObjectStore constructs an S3 object store. An empty bucket disables S3
 // and returns (nil, nil). Empty endpoints use AWS S3; an empty public endpoint
-// inherits the internal endpoint. Empty static credentials use the AWS default
-// credential chain.
+// inherits the internal endpoint. Normal config loading requires static
+// credentials via S3Config.validate; direct callers with empty credentials fall
+// back to the AWS default credential chain.
 func NewObjectStore(cfg S3Config) (*ObjectStore, error) {
 	if cfg.Bucket == "" {
 		return nil, nil
@@ -107,7 +108,7 @@ func NewObjectStore(cfg S3Config) (*ObjectStore, error) {
 	// reject it at startup instead of emitting unusable presigned URLs. This is
 	// still enforced when public_base_url wins URL construction, because
 	// public_endpoint always builds the public presign client.
-	if publicEndpoint != nil && !cfg.UsePathStyle {
+	if publicEndpoint != nil && !cfg.UsePathStyle && net.ParseIP(publicEndpoint.Hostname()) == nil {
 		if host := strings.ToLower(publicEndpoint.Hostname()); strings.HasPrefix(host, strings.ToLower(cfg.Bucket)+".") {
 			return fail(fmt.Errorf("s3: public endpoint %q already includes bucket %q; set public_endpoint to the service endpoint (e.g. https://cos.<region>.myqcloud.com) or use public_base_url for an exact prefix", publicEndpoint.Host, cfg.Bucket))
 		}
@@ -307,54 +308,52 @@ func (o *ObjectStore) putDetailReader(ctx context.Context, key, contentType stri
 		size = measured
 	}
 	if o.gzipThreshold <= 0 || size < o.gzipThreshold {
-		counter := &s3CountingReader{reader: body}
-		if err := o.Put(ctx, key, contentType, counter, size); err != nil {
+		if err := o.Put(ctx, key, contentType, body, size); err != nil {
 			return 0, err
 		}
-		return counter.n, nil
+		return size, nil
 	}
 	objectKey, err := o.objectKey(key)
 	if err != nil {
 		return 0, err
 	}
 
-	reader, writer := io.Pipe()
-	counter := &s3CountingWriter{writer: writer}
-	done := make(chan struct{})
-	var compressErr error
-	go func() {
-		defer close(done)
-		gzipWriter := gzip.NewWriter(counter)
-		if _, err := io.Copy(gzipWriter, body); err != nil {
-			compressErr = err
-		}
-		if err := gzipWriter.Close(); compressErr == nil {
-			compressErr = err
-		}
-		writer.CloseWithError(compressErr)
+	gzFile, err := createSpoolFile("nanollm-s3-gzip-*")
+	if err != nil {
+		return 0, o.wrapError("spool", key, err)
+	}
+	defer func() {
+		_ = gzFile.Close()
+		removeSpoolFile(gzFile.Name())
 	}()
+
+	gzipWriter := gzip.NewWriter(gzFile)
+	if _, err := io.Copy(gzipWriter, body); err != nil {
+		return 0, o.wrapError("compress", objectKey, err)
+	}
+	if err := gzipWriter.Close(); err != nil {
+		return 0, o.wrapError("compress", objectKey, err)
+	}
+	gzSize, err := gzFile.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, o.wrapError("spool", key, err)
+	}
+	if _, err := gzFile.Seek(0, io.SeekStart); err != nil {
+		return 0, o.wrapError("spool", key, err)
+	}
 
 	input := &s3.PutObjectInput{
 		Bucket:          aws.String(o.bucket),
 		Key:             aws.String(objectKey),
-		Body:            reader,
+		Body:            gzFile,
 		ContentType:     aws.String(contentType),
 		ContentEncoding: aws.String("gzip"),
+		ContentLength:   aws.Int64(gzSize),
 	}
-	putErr := o.put(ctx, input)
-	if putErr != nil {
-		reader.CloseWithError(putErr)
-	} else {
-		reader.Close()
+	if err := o.put(ctx, input); err != nil {
+		return 0, err
 	}
-	<-done
-	if putErr != nil {
-		return 0, putErr
-	}
-	if compressErr != nil {
-		return 0, o.wrapError("compress", objectKey, compressErr)
-	}
-	return counter.n, nil
+	return gzSize, nil
 }
 
 // Get retrieves an object and transparently decompresses gzip content.
@@ -413,7 +412,7 @@ func (o *ObjectStore) FileURL(ctx context.Context, sha string) (string, error) {
 	if o == nil {
 		return "", errors.New("s3: object store is disabled")
 	}
-	if !validS3FileSHA256(sha) {
+	if !validFileSHA256(sha) {
 		return "", errors.New("s3: invalid file SHA256")
 	}
 	return o.DetailURL(ctx, path.Join("files", sha))
@@ -497,7 +496,7 @@ func (o *ObjectStore) PutFile(ctx context.Context, sha, mime string, body io.Rea
 	if o == nil {
 		return errors.New("s3: object store is disabled")
 	}
-	if !validS3FileSHA256(sha) {
+	if !validFileSHA256(sha) {
 		return errors.New("s3: invalid file SHA256")
 	}
 	if body == nil {
@@ -542,19 +541,27 @@ func attachmentObjectHeaders(mime string) (contentType, contentDisposition strin
 	return "application/octet-stream", "attachment"
 }
 
+func cleanS3RelPath(raw, kind string) (string, error) {
+	for _, part := range strings.Split(raw, "/") {
+		if part == ".." {
+			return "", fmt.Errorf("s3: %s must not contain parent path segments", kind)
+		}
+	}
+	cleaned := path.Clean(raw)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("s3: invalid %s", kind)
+	}
+	return cleaned, nil
+}
+
 func (o *ObjectStore) objectKey(key string) (string, error) {
 	key = strings.TrimLeft(key, "/")
 	if key == "" {
 		return "", errors.New("s3: object key is required")
 	}
-	for _, part := range strings.Split(key, "/") {
-		if part == ".." {
-			return "", errors.New("s3: object key must not contain parent path segments")
-		}
-	}
-	key = path.Clean(key)
-	if key == "." || key == ".." || strings.HasPrefix(key, "../") {
-		return "", errors.New("s3: invalid object key")
+	key, err := cleanS3RelPath(key, "object key")
+	if err != nil {
+		return "", err
 	}
 	if o.prefix == "" {
 		return key, nil
@@ -562,34 +569,12 @@ func (o *ObjectStore) objectKey(key string) (string, error) {
 	return o.prefix + "/" + key, nil
 }
 
-func validS3FileSHA256(sha string) bool {
-	if len(sha) != 64 {
-		return false
-	}
-	for i := range len(sha) {
-		c := sha[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
 func normalizeS3Prefix(prefix string) (string, error) {
 	prefix = strings.Trim(strings.TrimSpace(prefix), "/")
 	if prefix == "" {
 		return "", nil
 	}
-	for _, part := range strings.Split(prefix, "/") {
-		if part == ".." {
-			return "", errors.New("s3: prefix must not contain parent path segments")
-		}
-	}
-	prefix = path.Clean(prefix)
-	if prefix == "." || prefix == ".." || strings.HasPrefix(prefix, "../") {
-		return "", errors.New("s3: invalid prefix")
-	}
-	return prefix, nil
+	return cleanS3RelPath(prefix, "prefix")
 }
 
 func parseS3Endpoint(name, raw string) (*url.URL, error) {
@@ -719,28 +704,6 @@ func isS3NotFound(err error) bool {
 		}
 	}
 	return false
-}
-
-type s3CountingReader struct {
-	reader io.Reader
-	n      int64
-}
-
-func (r *s3CountingReader) Read(p []byte) (int, error) {
-	n, err := r.reader.Read(p)
-	r.n += int64(n)
-	return n, err
-}
-
-type s3CountingWriter struct {
-	writer io.Writer
-	n      int64
-}
-
-func (w *s3CountingWriter) Write(p []byte) (int, error) {
-	n, err := w.writer.Write(p)
-	w.n += int64(n)
-	return n, err
 }
 
 type s3GzipReadCloser struct {

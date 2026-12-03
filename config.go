@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -39,8 +41,10 @@ type MySQLConfig struct {
 }
 
 type APIKey struct {
-	Name  string `yaml:"name"`
-	Value string `yaml:"value"`
+	Name       string `yaml:"name"`
+	Value      string `yaml:"value"`
+	digest     [sha256.Size]byte
+	digestDone bool
 }
 
 type ModelConfig struct {
@@ -154,10 +158,10 @@ func mergeHeaders(base, over map[string]string) map[string]string {
 	}
 	out := make(map[string]string, len(base)+len(over))
 	for k, v := range base {
-		out[k] = v
+		out[http.CanonicalHeaderKey(k)] = v
 	}
 	for k, v := range over {
-		out[k] = v
+		out[http.CanonicalHeaderKey(k)] = v
 	}
 	return out
 }
@@ -198,7 +202,8 @@ func (c *Config) validate() error {
 	}
 	seenKeyName := make(map[string]struct{}, len(c.APIKeys))
 	seenKeyValue := make(map[string]struct{}, len(c.APIKeys))
-	for i, k := range c.APIKeys {
+	for i := range c.APIKeys {
+		k := &c.APIKeys[i]
 		if k.Name == "" {
 			return fmt.Errorf("config: api_keys[%d] name is required", i)
 		}
@@ -211,6 +216,8 @@ func (c *Config) validate() error {
 		if _, dup := seenKeyValue[k.Value]; dup {
 			return fmt.Errorf("config: duplicate api_key value for %q", k.Name)
 		}
+		k.digest = sha256.Sum256([]byte(k.Value))
+		k.digestDone = true
 		seenKeyName[k.Name] = struct{}{}
 		seenKeyValue[k.Value] = struct{}{}
 	}

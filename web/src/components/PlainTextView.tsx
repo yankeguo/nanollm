@@ -60,19 +60,31 @@ export function VirtualText({ text, complete = true, label = "Plain text body pr
   );
 }
 
-export function PlainTextView({ text, onExpand, defaultExpanded = false }: { text: string; onExpand?: () => void; defaultExpanded?: boolean }) {
+export function PlainTextView({ text, onExpand, onCollapse, defaultExpanded = false }: { text: string; onExpand?: () => void; onCollapse?: () => void; defaultExpanded?: boolean }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
+  useEffect(() => {
+    setExpanded(defaultExpanded);
+  }, [text, defaultExpanded]);
   const preview = useMemo(() => textPreview(text), [text]);
   const truncated = preview.truncated && !expanded;
   const visible = truncated ? preview.visible : text;
+  const toggle = () => {
+    if (!expanded) {
+      if (onExpand) onExpand();
+      else setExpanded(true);
+      return;
+    }
+    if (onCollapse) onCollapse();
+    else setExpanded(false);
+  };
   return (
-    <div class="group/code relative" data-testid="plain-text-view">
+    <div class="relative" data-testid="plain-text-view">
       <VirtualText text={visible} complete={!truncated} />
       <CopyButton text={text} />
       {preview.truncated && (
         <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-fg-muted" data-testid="preview-truncation">
           <span>{truncated ? `Showing the first ${formatByteSize(detailPreviewLimit)} of ${formatByteSize(preview.totalBytes)}. The copy button retains the complete body.` : `Showing all ${formatByteSize(preview.totalBytes)}.`}</span>
-          <button type="button" class="btn btn-sm btn-outline-secondary" onClick={() => onExpand ? onExpand() : setExpanded(!expanded)}>
+          <button type="button" class="btn btn-sm btn-outline-secondary" onClick={toggle}>
             {expanded ? "Show less" : "Show full response"}
           </button>
         </div>

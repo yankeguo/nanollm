@@ -20,33 +20,16 @@ Chart.register(BarController, BarElement, CategoryScale, Filler, Legend, LinearS
 
 type ChartConfigFactory = (element: HTMLCanvasElement) => ChartConfiguration;
 
-function cssColor(name: string, fallback: string): string {
-  if (typeof document === "undefined") return fallback;
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
-}
-
-function useColorScheme(): boolean {
-  const [dark, setDark] = useState(() => typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() => typeof window !== "undefined" && window.matchMedia?.(query).matches);
   useEffect(() => {
-    const media = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const media = window.matchMedia?.(query);
     if (!media) return;
-    const update = () => setDark(media.matches);
+    const update = () => setMatches(media.matches);
     media.addEventListener?.("change", update);
     return () => media.removeEventListener?.("change", update);
-  }, []);
-  return dark;
-}
-
-function useReducedMotion(): boolean {
-  const [reduced, setReduced] = useState(() => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
-  useEffect(() => {
-    const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
-    if (!media) return;
-    const update = () => setReduced(media.matches);
-    media.addEventListener?.("change", update);
-    return () => media.removeEventListener?.("change", update);
-  }, []);
-  return reduced;
+  }, [query]);
+  return matches;
 }
 
 function useNearViewport(ref: { current: HTMLElement | null }): boolean {
@@ -106,12 +89,14 @@ const gaps = (series: number[]) => series.map((value) => (value > 0 ? value : nu
 const any = (series: number[]) => series.some((value) => value > 0);
 
 export function UsageCharts({ data }: { data: UsageChart }) {
-  const dark = useColorScheme();
-  const reducedMotion = useReducedMotion();
+  const dark = useMediaQuery("(prefers-color-scheme: dark)");
+  const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
   const labels = data.labels || [];
   const theme = useMemo(() => {
     // Read the semantic CSS variables so automatic light/dark mode also themes charts.
     void dark;
+    const styles = typeof document !== "undefined" ? getComputedStyle(document.documentElement) : null;
+    const cssColor = (name: string, fallback: string) => styles?.getPropertyValue(name).trim() || fallback;
     const accent = cssColor("--accent", "#0f766e");
     const info = cssColor("--info", "#126694");
     const success = cssColor("--success", "#167149");
@@ -160,7 +145,9 @@ export function UsageCharts({ data }: { data: UsageChart }) {
   }, [dark, reducedMotion]);
 
   const tokensConfig = useMemo<ChartConfigFactory>(() => {
-    const uncached = labels.map((_, index) => Math.max(0, (data.input[index] || 0) - (data.cache[index] || 0)));
+    const uncached = data.uncached?.length === labels.length
+      ? data.uncached
+      : labels.map((_, index) => Math.max(0, (data.input[index] || 0) - (data.cache[index] || 0)));
     return () => ({
       type: "bar",
       data: { labels, datasets: [

@@ -512,6 +512,77 @@ func (s *usageJSONScanner) decodeValue(dst any) error {
 	return json.Unmarshal(s.value, dst)
 }
 
+// scanKey scans a JSON object key after its opening quote. Keys exceeding
+// maxUsageJSONKeyBytes are still syntax-validated and skipped, returning "" so
+// oversized unknown keys never break usage parsing.
+func (s *usageJSONScanner) scanKey() (string, error) {
+	s.key = s.key[:0]
+	s.key = append(s.key, '"')
+	collect := true
+	for {
+		c, readErr := s.readByte()
+		if readErr != nil {
+			return "", readErr
+		}
+		if collect {
+			if len(s.key) >= maxUsageJSONKeyBytes {
+				collect = false
+			} else {
+				s.key = append(s.key, c)
+			}
+		}
+		switch c {
+		case '"':
+			if !collect {
+				return "", nil
+			}
+			var key string
+			if json.Unmarshal(s.key, &key) != nil {
+				return "", errInvalidUsageJSON
+			}
+			return key, nil
+		case '\\':
+			escape, readErr := s.readByte()
+			if readErr != nil {
+				return "", readErr
+			}
+			if collect {
+				if len(s.key) >= maxUsageJSONKeyBytes {
+					collect = false
+				} else {
+					s.key = append(s.key, escape)
+				}
+			}
+			switch escape {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			case 'u':
+				for i := 0; i < 4; i++ {
+					hex, readErr := s.readByte()
+					if readErr != nil {
+						return "", readErr
+					}
+					if !((hex >= '0' && hex <= '9') || (hex >= 'a' && hex <= 'f') || (hex >= 'A' && hex <= 'F')) {
+						return "", errInvalidUsageJSON
+					}
+					if collect {
+						if len(s.key) >= maxUsageJSONKeyBytes {
+							collect = false
+						} else {
+							s.key = append(s.key, hex)
+						}
+					}
+				}
+			default:
+				return "", errInvalidUsageJSON
+			}
+		default:
+			if c < 0x20 {
+				return "", errInvalidUsageJSON
+			}
+		}
+	}
+}
+
 // scanNestedUsage incrementally scans message/response. Their output/content
 // fields can be arbitrarily large, so only model and usage are decoded; every
 // other value is validated and skipped just like an unknown top-level field.
@@ -548,15 +619,9 @@ func (s *usageJSONScanner) scanNestedUsage(dst **nestedUsage) error {
 		if c != '"' {
 			return errInvalidUsageJSON
 		}
-		s.key = s.key[:0]
-		s.key = append(s.key, '"')
-		s.key, err = s.scanString(s.key, true, maxUsageJSONKeyBytes)
+		key, err := s.scanKey()
 		if err != nil {
 			return err
-		}
-		var key string
-		if json.Unmarshal(s.key, &key) != nil {
-			return errInvalidUsageJSON
 		}
 		c, err = s.nextNonSpace()
 		if err != nil || c != ':' {
@@ -601,15 +666,9 @@ func (s *usageJSONScanner) scanEnvelope(resp *usageEnvelope) error {
 		if c != '"' {
 			return errInvalidUsageJSON
 		}
-		s.key = s.key[:0]
-		s.key = append(s.key, '"')
-		s.key, err = s.scanString(s.key, true, maxUsageJSONKeyBytes)
+		key, err := s.scanKey()
 		if err != nil {
 			return err
-		}
-		var key string
-		if json.Unmarshal(s.key, &key) != nil {
-			return errInvalidUsageJSON
 		}
 		c, err = s.nextNonSpace()
 		if err != nil || c != ':' {
@@ -712,6 +771,9 @@ func parseUsageJSONReader(body io.Reader) tokenUsage {
 	if err != nil {
 		return tokenUsage{}
 	}
+	if _, err := s.nextNonSpace(); err != io.EOF {
+		return tokenUsage{}
+	}
 	return resp.tokenUsage()
 }
 
@@ -753,6 +815,70 @@ func parseUsageSSELine(line []byte) tokenUsage {
 	return parseUsageJSON(payload)
 }
 
+type sseLineEnvelope struct {
+	usageFields
+	Model    string          `json:"model"`
+	Message  json.RawMessage `json:"message"`
+	Response json.RawMessage `json:"response"`
+	Type     string          `json:"type"`
+	Choices  json.RawMessage `json:"choices"`
+	Error    json.RawMessage `json:"error"`
+	Usage    json.RawMessage `json:"usage"`
+}
+
+func unmarshalNestedUsage(raw json.RawMessage) *nestedUsage {
+	s := bytes.TrimSpace(raw)
+	if len(s) == 0 || s[0] != '{' {
+		return nil
+	}
+	var nested nestedUsage
+	if json.Unmarshal(s, &nested) != nil {
+		return nil
+	}
+	return &nested
+}
+
+func unmarshalUsageFields(raw json.RawMessage) *usageFields {
+	if jsonBlank(raw) {
+		return nil
+	}
+	var u usageFields
+	if json.Unmarshal(raw, &u) != nil {
+		return nil
+	}
+	return &u
+}
+
+func (ev sseLineEnvelope) tokenUsage() tokenUsage {
+	return usageEnvelope{
+		usageFields: ev.usageFields,
+		Model:       ev.Model,
+		Usage:       unmarshalUsageFields(ev.Usage),
+		Message:     unmarshalNestedUsage(ev.Message),
+		Response:    unmarshalNestedUsage(ev.Response),
+	}.tokenUsage()
+}
+
+type ndjsonLineEnvelope struct {
+	usageFields
+	Model    string          `json:"model"`
+	Usage    json.RawMessage `json:"usage"`
+	Message  json.RawMessage `json:"message"`
+	Response json.RawMessage `json:"response"`
+	Done     *bool           `json:"done"`
+	Error    json.RawMessage `json:"error"`
+}
+
+func (ev ndjsonLineEnvelope) tokenUsage() tokenUsage {
+	return usageEnvelope{
+		usageFields: ev.usageFields,
+		Model:       ev.Model,
+		Usage:       unmarshalUsageFields(ev.Usage),
+		Message:     unmarshalNestedUsage(ev.Message),
+		Response:    unmarshalNestedUsage(ev.Response),
+	}.tokenUsage()
+}
+
 // copySSE returns the parsed usage, the first output-eligible line time, the
 // protocol completion-marker time, and whether the stream carried an in-band
 // error event. The error return is only the copy error: a stream that reports
@@ -762,19 +888,51 @@ func copySSE(dst, ping io.Writer, src io.Reader, keepalive time.Duration) (token
 	var usage tokenUsage
 	var firstToken, completedAt time.Time
 	var sawError bool
+	var eventName string
 	err := pumpStream(dst, ping, src, keepalive, func(line []byte) {
-		// Metadata, usage-only, error, and terminal events do not represent
-		// output. Keepalive comments never reach this point.
-		if isSSEErrorLine(line) {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			eventName = ""
+			return
+		}
+		if bytes.HasPrefix(trimmed, []byte("event:")) {
+			eventName = string(bytes.TrimSpace(trimmed[len("event:"):]))
+			if eventName == "error" {
+				sawError = true
+			}
+			if completedAt.IsZero() && (eventName == "message_stop" || eventName == "response.completed") {
+				completedAt = time.Now()
+			}
+			return
+		}
+		payload, ok := sseDataPayload(trimmed)
+		if !ok {
+			return
+		}
+		if bytes.Equal(payload, []byte("[DONE]")) {
+			if completedAt.IsZero() {
+				completedAt = time.Now()
+			}
+			return
+		}
+		var ev sseLineEnvelope
+		if json.Unmarshal(payload, &ev) != nil {
+			if firstToken.IsZero() && eventName != "error" {
+				firstToken = time.Now()
+			}
+			return
+		}
+		isErr := eventName == "error" || ev.Type == "error" || streamErrorValue(ev.Error)
+		if isErr {
 			sawError = true
 		}
-		if firstToken.IsZero() && isSSEFirstTokenLine(line) {
+		if firstToken.IsZero() && !isErr && sseEnvelopeCarriesOutput(ev.Type, ev.Choices, ev.Usage) {
 			firstToken = time.Now()
 		}
-		if completedAt.IsZero() && isSSETerminalLine(line) {
+		if completedAt.IsZero() && (ev.Type == "message_stop" || ev.Type == "response.completed") {
 			completedAt = time.Now()
 		}
-		mergeUsage(&usage, parseUsageSSELine(line))
+		mergeUsage(&usage, ev.tokenUsage())
 	})
 	return usage, firstToken, completedAt, sawError, err
 }
@@ -792,18 +950,26 @@ func copyNDJSON(dst io.Writer, src io.Reader) (tokenUsage, time.Time, time.Time,
 		if len(line) == 0 {
 			return
 		}
-		if isNDJSONErrorLine(line) {
+		var ev ndjsonLineEnvelope
+		if json.Unmarshal(line, &ev) != nil {
+			if firstToken.IsZero() {
+				firstToken = time.Now()
+			}
+			return
+		}
+		isErr := streamErrorValue(ev.Error)
+		if isErr {
 			sawError = true
 		}
 		// Ollama sends role-only/empty message chunks before real output and a
 		// final "done":true object; neither is a token.
-		if firstToken.IsZero() && isNDJSONFirstTokenLine(line) {
+		if firstToken.IsZero() && !isErr && ndjsonEnvelopeCarriesOutput(ev.Done, ev.Message, ev.Response) {
 			firstToken = time.Now()
 		}
-		if completedAt.IsZero() && isNDJSONTerminalLine(line) {
+		if completedAt.IsZero() && ev.Done != nil && *ev.Done {
 			completedAt = time.Now()
 		}
-		mergeUsage(&usage, parseUsageJSON(line))
+		mergeUsage(&usage, ev.tokenUsage())
 	})
 	return usage, firstToken, completedAt, sawError, err
 }
@@ -822,14 +988,19 @@ func pumpStream(dst, ping io.Writer, src io.Reader, keepalive time.Duration, sca
 			return err
 		}
 		carry = append(carry, chunk...)
+		pos := 0
 		for {
-			i := bytes.IndexByte(carry, '\n')
+			i := bytes.IndexByte(carry[pos:], '\n')
 			if i < 0 {
 				break
 			}
-			line := bytes.TrimRight(carry[:i], "\r")
-			carry = carry[i+1:]
+			line := bytes.TrimRight(carry[pos:pos+i], "\r")
+			pos += i + 1
 			scan(line)
+		}
+		if pos > 0 {
+			n := copy(carry, carry[pos:])
+			carry = carry[:n]
 		}
 		if len(carry) > maxSSEScan {
 			scan(carry)
@@ -918,41 +1089,18 @@ func sseDataPayload(line []byte) ([]byte, bool) {
 	return payload, len(payload) > 0
 }
 
-// isSSEFirstTokenLine reports whether an SSE data line can carry the first
-// streamed output token. OpenAI Chat/Completions metadata chunks (role-only or
-// empty deltas), usage-only chunks, lifecycle events (Anthropic message_* and
-// content_block_*, OpenAI Responses response.*), error events, and the [DONE]
-// sentinel do not count. Unknown envelopes keep the historical data-line
-// behavior so compatible vendors that do not follow the standard shape still
-// get TTFT.
-func isSSEFirstTokenLine(line []byte) bool {
-	payload, ok := sseDataPayload(line)
-	if !ok || bytes.Equal(payload, []byte("[DONE]")) {
-		return false
-	}
-	var event struct {
-		Type    string          `json:"type"`
-		Choices json.RawMessage `json:"choices"`
-		Error   json.RawMessage `json:"error"`
-		Usage   json.RawMessage `json:"usage"`
-	}
-	if json.Unmarshal(payload, &event) != nil {
-		return true
-	}
-	if streamErrorValue(event.Error) {
-		return false
-	}
-	if !jsonBlank(event.Choices) {
+func sseEnvelopeCarriesOutput(typ string, choices, usage json.RawMessage) bool {
+	if !jsonBlank(choices) {
 		// OpenAI Chat Completions (choices[].delta) and Completions
 		// (choices[].text).
-		return choicesCarryOutput(event.Choices)
+		return choicesCarryOutput(choices)
 	}
-	if event.Type != "" {
-		return sseEventTypeCarriesOutput(event.Type)
+	if typ != "" {
+		return sseEventTypeCarriesOutput(typ)
 	}
 	// A data line without choices/type is output only if it is not a
 	// usage-only terminal chunk.
-	return jsonBlank(event.Usage)
+	return jsonBlank(usage)
 }
 
 // choicesCarryOutput reports whether an OpenAI choices array contains generated
@@ -1037,29 +1185,6 @@ func sseEventTypeCarriesOutput(typ string) bool {
 	return true
 }
 
-// isSSETerminalLine recognizes the standard OpenAI Chat/Completions,
-// Anthropic Messages, and OpenAI Responses completion markers. A clean EOF
-// without one is treated as an incomplete stream.
-func isSSETerminalLine(line []byte) bool {
-	line = bytes.TrimSpace(line)
-	if bytes.HasPrefix(line, []byte("event:")) {
-		event := string(bytes.TrimSpace(line[len("event:"):]))
-		return event == "message_stop" || event == "response.completed"
-	}
-	payload, ok := sseDataPayload(line)
-	if !ok {
-		return false
-	}
-	if bytes.Equal(payload, []byte("[DONE]")) {
-		return true
-	}
-	var event struct {
-		Type string `json:"type"`
-	}
-	return json.Unmarshal(payload, &event) == nil &&
-		(event.Type == "message_stop" || event.Type == "response.completed")
-}
-
 // isSSEErrorLine reports whether an SSE line announces an in-stream error:
 // the SSE `event: error` field, a JSON data payload with a non-empty top-level
 // `error` member, or a data payload whose top-level `type` is `"error"` (the
@@ -1088,53 +1213,30 @@ func isSSEErrorLine(line []byte) bool {
 	return streamErrorValue(event.Error)
 }
 
-// isNDJSONFirstTokenLine reports whether an Ollama-style NDJSON line carries
-// generated output rather than an error, keepalive metadata, or the final
-// `"done":true` object.
-func isNDJSONFirstTokenLine(line []byte) bool {
-	var event struct {
-		Done     *bool           `json:"done"`
-		Error    json.RawMessage `json:"error"`
-		Message  json.RawMessage `json:"message"`
-		Response json.RawMessage `json:"response"`
-	}
-	if json.Unmarshal(line, &event) != nil {
-		return true // not a JSON object: preserve historical behavior
-	}
-	if streamErrorValue(event.Error) {
+func ndjsonEnvelopeCarriesOutput(done *bool, messageRaw, responseRaw json.RawMessage) bool {
+	if done != nil && *done {
 		return false
 	}
-	if event.Done != nil && *event.Done {
-		return false
-	}
-	if !jsonBlank(event.Message) {
+	if !jsonBlank(messageRaw) {
 		var message struct {
 			Content   json.RawMessage `json:"content"`
 			Thinking  json.RawMessage `json:"thinking"`
 			ToolCalls json.RawMessage `json:"tool_calls"`
 		}
-		if json.Unmarshal(event.Message, &message) != nil {
+		if json.Unmarshal(messageRaw, &message) != nil {
 			return true
 		}
 		return !jsonZeroValue(message.Content) ||
 			!jsonZeroValue(message.Thinking) ||
 			!jsonZeroValue(message.ToolCalls)
 	}
-	if !jsonBlank(event.Response) {
+	if !jsonBlank(responseRaw) {
 		// Ollama /api/generate uses a flat "response" string.
-		return !jsonZeroValue(event.Response)
+		return !jsonZeroValue(responseRaw)
 	}
 	// No recognized field: a done:false metadata object is not output, but an
 	// unknown envelope keeps the historical behavior for compatible vendors.
-	return event.Done == nil
-}
-
-// isNDJSONTerminalLine reports Ollama's `"done":true` completion marker.
-func isNDJSONTerminalLine(line []byte) bool {
-	var event struct {
-		Done bool `json:"done"`
-	}
-	return json.Unmarshal(line, &event) == nil && event.Done
+	return done == nil
 }
 
 // isNDJSONErrorLine reports whether an NDJSON line is an in-band error object

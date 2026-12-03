@@ -4,7 +4,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "pr
 import { CopyButton } from "./CopyButton";
 import { JsonView } from "./JsonView";
 import { PlainTextView, VirtualText } from "./PlainTextView";
-import { mergeStreamEvents, supportsDeltaMerge } from "../lib/streamMerge";
+import { isRecord, mergeStreamEvents, supportsDeltaMerge } from "../lib/streamMerge";
 import type { DeltaBlock } from "../lib/streamMerge";
 import { countStreamCategories, streamCategories } from "../lib/streamStats";
 import { formatByteSize, textByteLength } from "../lib/preview";
@@ -106,10 +106,6 @@ function parseEvents(text: string, mode: StreamMode): StreamEvent[] {
   }
   if (blockStart < text.length) events.push(parseSSEBlock(text.slice(blockStart)));
   return events;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function displayEvent(block: StreamEvent, mode: StreamMode): DisplayEvent {
@@ -222,7 +218,11 @@ function likelyLongEventData(text: string): boolean {
 
 function CompactEventView({ item, index }: { item: DisplayEvent; index: number }) {
   const data = item.block.data ?? item.block.raw;
-  const summary = data.replace(/\s+/g, " ").trim();
+  const compactTitle = useMemo(() => {
+    const raw = data.length > 512 ? data.slice(0, 512) : data;
+    const flat = raw.replace(/\s+/g, " ").trim();
+    return flat.length > 240 || data.length > 512 ? `${flat.slice(0, 240)}…` : flat;
+  }, [data]);
   const dataID = useId();
   const dataRef = useRef<HTMLElement>(null);
   const [expanded, setExpanded] = useState(false);
@@ -272,7 +272,7 @@ function CompactEventView({ item, index }: { item: DisplayEvent; index: number }
             id={dataID}
             class={`block min-w-0 whitespace-pre-wrap break-words font-mono leading-4 text-fg-muted ${collapsed ? "overflow-hidden" : "overflow-visible"}`}
             style={{ maxHeight: expanded ? "none" : `${collapsedEventDataHeight}px` }}
-            title={summary}
+            title={compactTitle}
             data-testid="stream-event-data"
             data-collapsed={collapsed ? "true" : "false"}
           >{data || "(empty event)"}</code>
@@ -305,7 +305,7 @@ function StreamViewContent({ text, mode }: { text: string; mode: StreamMode }) {
   const bytes = useMemo(() => textByteLength(text), [text]);
 
   return (
-    <div class="group/code relative" data-testid="stream-view">
+    <div class="relative" data-testid="stream-view">
       <CopyButton text={text} />
       <div class="stream-stats" data-testid="stream-stats">
         <div class="stream-stats-summary">
@@ -329,11 +329,11 @@ function StreamViewContent({ text, mode }: { text: string; mode: StreamMode }) {
         <div class="empty" data-testid="stream-empty">Empty {mode.toUpperCase()} stream.</div>
       ) : (
         <div class="flex flex-col gap-2">
-          {visible.map((item, index) => item.kind === "delta"
-            ? <MergedDeltaView item={item} key={index} />
+          {visible.map((item) => item.kind === "delta"
+            ? <MergedDeltaView item={item} key={`delta-${item.firstIndex}`} />
             : supportsDeltaMerge(protocol) && (item.event.validJSON || item.event.done)
-              ? <CompactEventView item={item.event} index={item.index} key={index} />
-              : <StreamEventView item={item.event} index={item.index} key={index} />)}
+              ? <CompactEventView item={item.event} index={item.index} key={`event-${item.index}`} />
+              : <StreamEventView item={item.event} index={item.index} key={`event-${item.index}`} />)}
         </div>
       )}
 

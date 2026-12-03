@@ -2,6 +2,8 @@ package main
 
 import (
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -234,8 +236,17 @@ func TestDocumentationContracts(t *testing.T) {
 				"AGENTS.md":        {"this is CSR, not SSR markup hydration", "HTML byte counts data-dependent", "manual verification, not a committed automated assertion"},
 			},
 			forbidden: map[string][]string{
-				"docs/admin.md":    {"hydrate that data"},
-				"docs/admin.zh.md": {"四个 Preact entry 分别 hydrate"},
+				"docs/admin.md":    {"hydrate that data", "two-level lazy expansion", "100-entry collection batches"},
+				"docs/admin.zh.md": {"四个 Preact entry 分别 hydrate", "JSON 默认展开两层", "集合每批 100 项"},
+				"AGENTS.md":        {"Dark UI", "JSON depth/collections are lazy"},
+			},
+		},
+		{
+			id: "D-16_bilingual_architecture_and_compression_parity",
+			required: map[string][]string{
+				"docs/architecture.md":     {"GET` | `/healthz`", "64 MiB"},
+				"docs/architecture.zh.md":  {"GET /healthz", "64 MiB"},
+				"docs/configuration.zh.md": {"64 MiB"},
 			},
 		},
 	}
@@ -254,4 +265,92 @@ func TestDocumentationContracts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDocsLinksAndAnchors(t *testing.T) {
+	docFiles := []string{"README.md", "README.zh.md"}
+	entries, err := os.ReadDir("docs")
+	require.NoError(t, err)
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".md") {
+			docFiles = append(docFiles, filepath.Join("docs", entry.Name()))
+		}
+	}
+
+	headingsByFile := make(map[string]map[string]bool, len(docFiles))
+	headingRe := regexp.MustCompile(`(?m)^#{1,6}\s+(.+?)\s*$`)
+	for _, file := range docFiles {
+		raw, err := os.ReadFile(file)
+		require.NoError(t, err)
+		anchors := make(map[string]bool)
+		seen := make(map[string]int)
+		for _, match := range headingRe.FindAllStringSubmatch(string(raw), -1) {
+			slug := githubHeadingSlug(match[1])
+			if slug == "" {
+				continue
+			}
+			if count := seen[slug]; count > 0 {
+				anchors[fmtSlugCount(slug, count)] = true
+			} else {
+				anchors[slug] = true
+			}
+			seen[slug]++
+		}
+		headingsByFile[filepath.Clean(file)] = anchors
+	}
+
+	linkRe := regexp.MustCompile(`\[[^\]]+\]\(([^)\s]+)\)`)
+	for _, file := range docFiles {
+		raw, err := os.ReadFile(file)
+		require.NoError(t, err)
+		baseDir := filepath.Dir(file)
+		for _, match := range linkRe.FindAllStringSubmatch(string(raw), -1) {
+			target := match[1]
+			if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "mailto:") {
+				continue
+			}
+			pathPart, anchor, hasAnchor := strings.Cut(target, "#")
+			resolved := file
+			if pathPart != "" {
+				resolved = filepath.Clean(filepath.Join(baseDir, pathPart))
+			}
+			info, statErr := os.Stat(resolved)
+			require.NoErrorf(t, statErr, "%s: broken link target %q", file, target)
+			require.Falsef(t, info.IsDir(), "%s: link target %q is a directory", file, target)
+			if hasAnchor && strings.HasSuffix(resolved, ".md") {
+				anchors := headingsByFile[resolved]
+				require.Truef(t, anchors[anchor], "%s: missing heading anchor #%s in %s", file, anchor, resolved)
+			}
+		}
+	}
+}
+
+func githubHeadingSlug(heading string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(heading)) {
+		switch {
+		case r == ' ':
+			b.WriteByte('-')
+		case r == '-' || r == '_' || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r > 0x7f:
+			if r != '`' && r != '*' && r != '（' && r != '）' && r != '：' && r != '、' && r != '，' && r != '。' && r != '？' && r != '！' && r != '“' && r != '”' {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return b.String()
+}
+
+func fmtSlugCount(slug string, n int) string {
+	var b strings.Builder
+	b.WriteString(slug)
+	b.WriteByte('-')
+	// small positive integer formatter without importing strconv/fmt
+	digits := make([]byte, 0, 4)
+	for x := n; x > 0; x /= 10 {
+		digits = append(digits, byte('0'+x%10))
+	}
+	for i := len(digits) - 1; i >= 0; i-- {
+		b.WriteByte(digits[i])
+	}
+	return b.String()
 }

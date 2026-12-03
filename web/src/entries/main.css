@@ -283,7 +283,7 @@ body {
     @apply mb-3 text-xs text-fg-muted;
   }
   .stream-stats-summary {
-    @apply flex flex-wrap items-center gap-x-3 gap-y-2 pr-16;
+    @apply flex flex-wrap items-center gap-x-3 gap-y-2 pr-24;
   }
   .stream-stats-summary > span:not(.badge) {
     @apply whitespace-nowrap;
@@ -462,7 +462,7 @@ body {
   }
 
   .codebox {
-    @apply m-0 max-h-[32rem] overflow-auto rounded-lg border border-edge bg-surface-inset p-4 pr-16 font-mono text-xs leading-6 break-words whitespace-pre-wrap text-fg-muted;
+    @apply m-0 max-h-[32rem] overflow-auto rounded-lg border border-edge bg-surface-inset p-4 pr-24 font-mono text-xs leading-6 break-words whitespace-pre-wrap text-fg-muted;
   }
   .plain-codebox {
     @apply break-normal whitespace-pre;

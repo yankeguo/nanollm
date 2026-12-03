@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 )
 
 type requestMeta struct {
 	Model  string
 	Stream bool
 	Body   []byte
+	raw    map[string]json.RawMessage
 }
 
 func parseRequest(body []byte) (*requestMeta, error) {
@@ -26,7 +28,20 @@ func parseRequest(body []byte) (*requestMeta, error) {
 		return nil, fmt.Errorf("request body missing model")
 	}
 	stream, _ := rawJSONBool(raw["stream"])
-	return &requestMeta{Model: model, Stream: stream, Body: body}, nil
+	return &requestMeta{Model: model, Stream: stream, Body: body, raw: raw}, nil
+}
+
+func rewriteMetaRequest(meta *requestMeta, upstreamModel string, injectStreamUsage bool) ([]byte, error) {
+	if meta == nil || meta.raw == nil {
+		var body []byte
+		var stream bool
+		if meta != nil {
+			body = meta.Body
+			stream = meta.Stream
+		}
+		return rewriteRequest(body, upstreamModel, stream, injectStreamUsage)
+	}
+	return rewriteParsedRequest(maps.Clone(meta.raw), upstreamModel, meta.Stream, injectStreamUsage)
 }
 
 func rewriteRequest(body []byte, upstreamModel string, stream, injectStreamUsage bool) ([]byte, error) {
@@ -34,6 +49,10 @@ func rewriteRequest(body []byte, upstreamModel string, stream, injectStreamUsage
 	if err != nil {
 		return nil, err
 	}
+	return rewriteParsedRequest(raw, upstreamModel, stream, injectStreamUsage)
+}
+
+func rewriteParsedRequest(raw map[string]json.RawMessage, upstreamModel string, stream, injectStreamUsage bool) ([]byte, error) {
 	if upstreamModel != "" {
 		b, err := encodeJSONValue(upstreamModel)
 		if err != nil {

@@ -47,12 +47,14 @@ export function usePageData(initial: PageData, fetchImpl: Fetch = fetch) {
       const controller = new AbortController();
       abortRef.current = controller;
       const current = ++sequence.current;
-      if (push) window.history.pushState({ nanollm: true }, "", url);
       setLoading(true);
       setError("");
       try {
         const next = await fetchPage(url, fetchImpl, controller.signal);
-        if (current === sequence.current) setData(next);
+        if (current === sequence.current) {
+          if (push) window.history.pushState({ nanollm: true }, "", url);
+          setData(next);
+        }
       } catch (err) {
         if (current === sequence.current && !controller.signal.aborted) {
           setError(err instanceof Error ? err.message : "page request failed");

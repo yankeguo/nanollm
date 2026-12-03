@@ -62,8 +62,8 @@ func newAdminPageData(kind, title, nav string, f adminFilter) adminPageData {
 		Page:     kind,
 		Title:    title,
 		Nav:      nav,
-		UsageURL: f.forUsage().path("usage", "/usage"),
-		CallsURL: f.path("calls", "/calls"),
+		UsageURL: f.forUsage().path("/usage"),
+		CallsURL: f.path("/calls"),
 	}
 }
 

@@ -11,6 +11,7 @@
 - **调用成功但 `s3_missing=true`**：上游调用仍按自身状态归类；检查对象存储网络、权限和 bucket，不要把该标记当作上游失败。
 - **详情初始请求 404**：索引存在但 `meta.json` 不存在，或该记录没有配置详情存储；也可能是 provider lifecycle 已删除对象。代理正文路由的对象缺失同样为 404；默认直连正文则由浏览器直接显示 provider 状态。
 - **详情初始请求 413**：存储的 `meta.json` 大于 4 MiB 管理端读取上限；这不是正文大小限制。
+- **详情初始请求 500 `invalid metadata`**：`meta.json` 读取成功但 JSON 损坏，不代表对象不存在。
 - **详情初始请求/代理 502**：对象存储读取或 presign 失败，不等同于对象不存在；默认直连正文失败不会由 nanollm 改写成 502。
 - **并发错误登录返回 429**：已有一个错误登录持有全局 1 秒失败槽，这是预期行为；限流不根据 XFF/客户端 IP 分桶。
 - **登出返回 403 `cross-site logout rejected`**：带 `Origin` 时其 host/scheme 与请求 Host、预期协议不一致；或没有 `Origin` 且 `Sec-Fetch-Site` 为 `same-site`/`cross-site`。已通过校验的 `Origin` 优先且已足够；浏览器把同站表单 POST 标成 `Sec-Fetch-Site: same-site` 时不再拦截。反向代理场景检查是否透传原始 `Host`，以及可信代理提供的 `X-Forwarded-Proto` 是否为 `https`。
@@ -24,3 +25,10 @@
 - **host 中 bucket 重复并报 `ERR_CERT_COMMON_NAME_INVALID`**：浏览器 URL 出现了 `<bucket>.<bucket>.<endpoint>`。把 `public_endpoint` 改为服务 endpoint（腾讯云 COS 为 `https://cos.<region>.myqcloud.com`），或把完整 bucket host 放进 `public_base_url`；启动校验会拒绝该错误配置。
 - **浏览器无法访问继承的附件 URL**：不要依赖仅内网可达的 `S3_ENDPOINT`，显式设置完整独立的 `S3_PUBLIC_ENDPOINT` 或 `S3_PUBLIC_BASE_URL`。
 - **lifecycle 后 MySQL 行仍在**：这是预期行为，provider 只清理对象，不清理索引。
+
+## 代理与指标排障
+
+- **已配置的模型返回 404**：检查请求路径与该模型 `providers[].protocols` 是否匹配对应协议（nanollm 不做跨协议转换），参见[架构与请求处理](architecture.zh.md)。
+- **压缩请求返回 415 / 400 / 413**：仅支持单层 `gzip`/`x-gzip`/`zstd`（否则 `415`），压缩数据损坏返回 `400`，编码或解码后超过 64 MiB 返回 `413`。
+- **429 或 500 未故障转移**：符合预期的 cache-preserving 策略；仅在取得可用响应前的传输失败或 HTTP `502`/`503`/`504` 时切换供应商。
+- **流式调用的 `output_speed` 为 0**：要求 HTTP 2xx、复制无错误、`output_tokens > 0`、存在首 token、无流内错误事件、存在标准完成标记（`[DONE]`、`message_stop`、`response.completed` 或 `"done":true`），且首 token 到完成标记间隔不少于 10 ms。参见[存储](storage.zh.md)与[配置](configuration.zh.md)。

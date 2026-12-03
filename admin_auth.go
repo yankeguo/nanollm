@@ -124,7 +124,8 @@ func cookieSecure(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	vals := r.Header.Values("X-Forwarded-Proto")
+	return len(vals) == 1 && strings.EqualFold(vals[0], "https")
 }
 
 func (s *Server) setAdminCookie(w http.ResponseWriter, r *http.Request) {
@@ -184,7 +185,7 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 func adminLogoutSameOrigin(r *http.Request) bool {
 	if origin := r.Header.Get("Origin"); origin != "" {
 		parsed, err := url.Parse(origin)
-		if err != nil || parsed.Host == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		if err != nil || parsed.User != nil || parsed.Host == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" ||
 			!strings.EqualFold(parsed.Host, r.Host) {
 			return false
 		}

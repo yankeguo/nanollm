@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"strconv"
@@ -69,17 +70,17 @@ func (c *S3Config) UnmarshalYAML(node *yaml.Node) error {
 		return fmt.Errorf("config: s3: %w", err)
 	}
 	*c = S3Config{
-		Endpoint:        raw.Endpoint,
-		PublicEndpoint:  raw.PublicEndpoint,
-		PublicBaseURL:   raw.PublicBaseURL,
-		Bucket:          raw.Bucket,
-		Region:          raw.Region,
+		Endpoint:        strings.TrimSpace(raw.Endpoint),
+		PublicEndpoint:  strings.TrimSpace(raw.PublicEndpoint),
+		PublicBaseURL:   strings.TrimSpace(raw.PublicBaseURL),
+		Bucket:          strings.TrimSpace(raw.Bucket),
+		Region:          strings.TrimSpace(raw.Region),
 		AccessKeyID:     raw.AccessKeyID,
 		SecretAccessKey: raw.SecretAccessKey,
 		UsePathStyle:    raw.UsePathStyle,
 		PublicRead:      raw.PublicRead,
 		DetailProxy:     raw.DetailProxy,
-		Prefix:          raw.Prefix,
+		Prefix:          strings.TrimSpace(raw.Prefix),
 		configured:      true,
 	}
 	if strings.TrimSpace(raw.PresignTTL) != "" {
@@ -107,8 +108,8 @@ func parseS3Duration(s string) (time.Duration, error) {
 	}
 	if strings.HasSuffix(s, "d") {
 		days, err := strconv.ParseFloat(strings.TrimSuffix(s, "d"), 64)
-		if err != nil {
-			return 0, err
+		if err != nil || math.IsNaN(days) || math.IsInf(days, 0) {
+			return 0, fmt.Errorf("invalid duration %q", s)
 		}
 		return time.Duration(days * 24 * float64(time.Hour)), nil
 	}

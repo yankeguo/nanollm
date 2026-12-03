@@ -98,9 +98,10 @@ models:
 - 每个供应商至少定义一个协议块。协议块的 `url` 是完整上游 URL，不是 base URL；上游认证放入 `headers`。
 - `models[].providers` 的顺序就是故障转移顺序；每项的 `protocols` 必须是非空子集，且只能引用该供应商已经定义的协议块。
 - `providers[].model` 是供应商默认上游模型；关联的 `model` 可覆盖它；协议块内的 `model` 优先级更高。二者均为空时保留客户端模型名。
-- `public_base_url`、`public_endpoint`、`endpoint` 必须是完整的 HTTP/HTTPS URL，不能内嵌用户名密码，也不能带 query 或 fragment。
+- `public_base_url`、`public_endpoint`、`endpoint` 必须是完整的 HTTP/HTTPS URL，不能内嵌用户名密码，不能带 query 或 fragment，也不能包含非 ASCII 主机名（需使用 IDNA 编码）、`RawPath` 编码或 `.` / `..` 路径段。
+- 请求体支持单层 `gzip` / `x-gzip` / `zstd` 压缩，编码或解码后均不得超过 **64 MiB**（超限返回 `413`，不支持或多层编码返回 `415`，损坏返回 `400`）；转发上游时始终去除 `Content-Encoding` 并使用未压缩正文。
 - `presign_ttl` 必须符合 SigV4 的 **1 秒至 168 小时（7 天），含边界**，可写 Go duration（如 `2h`、`168h`）或天数（如 `7d`）；默认 `168h`。
-- `gzip_threshold` 必须是非负整数，默认 `1048576`；`prefix` 必须是干净的相对 key 前缀，不能含父目录跳转。
+- `gzip_threshold` 必须是非负整数，默认 `1048576`；`prefix` 必须是干净的相对 key 前缀，不能含父目录跳转。更多完整供应商示例见 [config.example.yaml](../config.example.yaml)。
 
 ### 通用 YAML 字段表
 
@@ -150,31 +151,13 @@ echo 'my-password' | go run ./scripts/gen-admin-password
 echo 'my-password' | go run ./scripts/gen-admin-password -verify '$scrypt$ln=15,r=8,p=1$<salt>$<hash>'
 ```
 
-格式为 `$scrypt$ln=15,r=8,p=1$<salt-base64>$<hash-base64>`，使用无 padding 的标准 base64、16 字节随机 salt 和 32 字节派生 key。空密码和超过 1024 字节的密码会被拒绝。解析严格检查格式，并在派生前拒绝 `ln > 20`、`r > 32`、`p > 16`。旧 `admin.password` 键即使为空也会触发启动失败，错误中包含迁移命令。
+格式为 `$scrypt$ln=15,r=8,p=1$<salt-base64>$<hash-base64>`，使用无 padding 的标准 base64、16 字节随机 salt 和 32 字节派生 key。空密码和超过 1024 字节的密码会被拒绝。解析严格检查格式，并在派生前拒绝 `ln < 1` 或 `ln > 20`、`r < 1` 或 `r > 32`、`p < 1` 或 `p > 16`。旧 `admin.password` 键即使为空也会触发启动失败，错误中包含迁移命令。
 
 默认 `N=2^15`（`ln=15`）、`r=8`、`p=1`，单次派生约需 32 MiB。OWASP 对新密码存储推荐更强的 `N=2^17`；这里针对单管理员登录端点选择较低的内存/CPU 开销作为平衡。独立的全局 scrypt 槽把每个 Server 的密码校验串行化为最多一次派生。校验后，失败响应沿用 1 秒全局失败槽并立即限流额外失败；成功登录仍可在失败响应等待期间完成。
 
 登录成功后签发 HS256 JWT，写入原有 HttpOnly、SameSite=Lax、12 小时 Cookie。claims 为 `sub`、`iat`、`exp`；校验要求 `alg` 严格等于 `HS256`、HMAC 常量时间比较通过、`sub` 匹配且 `exp` 未过期。各段使用无 padding 的 base64url。`iat` 在校验时可选，但不得比当前时间晚超过 1 分钟。
 
 `admin.secret_key` 是独立于密码哈希的 JWT 签名密钥，**生产环境建议配置至少 32 字节的稳定随机 secret**。为空时，nanollm 启动时在内存生成随机 32 字节 key，只记录生成事件而不打印 key；重启后旧会话失效，不同副本也无法互认 Cookie。轮换 `secret_key` 会使所有既有管理会话失效；仅修改密码哈希不会撤销已经签发的 JWT。前端登录表单和会话流程不变。
-
-### S3 字段表
-
-| 字段 | 是否必填 | 说明 |
-|---|---|---|
-| `s3.bucket` | 启用 S3 时必填 | bucket 名 |
-| `s3.region` | 启用 S3 时必填 | 签名 region；MinIO 也必须提供 |
-| `s3.access_key_id` | 启用 S3 时必填 | 静态访问凭据 ID |
-| `s3.secret_access_key` | 启用 S3 时必填 | 静态访问凭据 secret |
-| `s3.endpoint` | 否 | 服务端 Put/Get/Head 使用的 endpoint；空值走 AWS 默认 |
-| `s3.public_endpoint` | 否 | 未设置 `public_base_url` 时，浏览器直链及独立 presign 客户端使用的完整 S3 **服务** endpoint，**不含 bucket**；默认继承 `endpoint`。virtual-host 模式下由 nanollm 前置一次 `<bucket>.`；若 host 已以 `<bucket>.` 开头，除非 `use_path_style=true`，否则启动报错 |
-| `s3.public_base_url` | 否 | 精确 `<base>/<objectKey>` URL 前缀；objectKey 包含 `s3.prefix`，不自动添加 bucket；**bucket 属于公开 host 时必须写进该前缀**（如 `https://<bucket>.cos.<region>.myqcloud.com`）；优先于 `public_endpoint` |
-| `s3.use_path_style` | 否 | 是否 path-style；MinIO 通常设 `true`，默认 `false` |
-| `s3.public_read` | 否 | `true` 不签名公开直链（公开 CDN 或公开读对象策略）；`false` presign，默认 `false`；同时用于附件和默认正文直链 |
-| `s3.detail_proxy` | 否 | 默认 `false`，浏览器直连 request/response URL；`true` 改用根路径 `GET /calls/{id}/request`、`/calls/{id}/response` 流式代理，仅用于无法配置 CORS 的环境 |
-| `s3.presign_ttl` | 否 | presign GET 有效期；1 秒至 7 天（含边界），默认 7 天 |
-| `s3.gzip_threshold` | 否 | JSON gzip 阈值；默认 1 MiB，0 禁用 |
-| `s3.prefix` | 否 | 所有对象统一前缀；空值时直接从 `calls/`、`files/` 开始 |
 
 ## S3 环境变量完整说明
 
@@ -212,7 +195,7 @@ COS > OSS > MINIO
 | `S3_PREFIX` | `s3.prefix`；S3 通用层额外支持 |
 | `S3_GZIP_THRESHOLD` | `s3.gzip_threshold`，非负字节数；S3 通用层额外支持 |
 
-只有 **`S3_DETAIL_PROXY` 环境变量**单独出现时不会启用 S3。相反，任何非 null 的 YAML **`s3:` 映射都会启用 S3**，即使只写 `detail_proxy: true`；这种不完整映射会在启动校验时 fail-fast，不会进入仅索引模式。
+在通用 `S3_*` 与 vendor（`COS_*` / `OSS_*` / `MINIO_*`）环境变量中，只有 **`S3_DETAIL_PROXY` 环境变量**单独出现时不会启用 S3（ambient `AWS_*` 也不会单独启用 S3，见下文）。相反，任何非 null 的 YAML **`s3:` 映射都会启用 S3**，即使只写 `detail_proxy: true`；这种不完整映射会在启动校验时 fail-fast，不会进入仅索引模式。
 
 ### AWS / COS / OSS / MinIO 别名（逐项）
 

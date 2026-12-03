@@ -80,7 +80,7 @@ func (s *callLogSpool) Write(p []byte) (int, error) {
 		return n, nil
 	}
 	if s.file == nil {
-		file, err := createSpoolFile("nanollm-call-log-*.json")
+		file, err := createSpoolFile("nanollm-call-log-*.tmp")
 		if err != nil {
 			s.err = err
 			return n, nil

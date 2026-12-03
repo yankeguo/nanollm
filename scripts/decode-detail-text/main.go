@@ -346,6 +346,9 @@ func newS3Client(ctx context.Context, settings s3Settings) (*s3.Client, error) {
 	}
 	return s3.NewFromConfig(awsConfig, func(options *s3.Options) {
 		options.UsePathStyle = settings.UsePathStyle
+		// retryOp owns retry attempts/backoff for each S3 operation; disable the
+		// SDK's built-in retryer to avoid multiplying attempts on transient errors.
+		options.Retryer = aws.NopRetryer{}
 		// Match the server: checksums are opt-in so plain-HTTP S3-compatible
 		// stores (COS/MinIO) accept PutObject exactly like nanollm does.
 		options.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired

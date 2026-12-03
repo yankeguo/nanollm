@@ -78,7 +78,7 @@ func (s *Server) lookupAdminCall(w http.ResponseWriter, r *http.Request) (LLMCal
 			return call, false
 		}
 		log.Println("admin call lookup:", err)
-		http.Error(w, "query failed", http.StatusInternalServerError)
+		writeAdminError(w, r, http.StatusInternalServerError, "query failed")
 		return call, false
 	}
 	return call, true
@@ -93,7 +93,7 @@ func (s *Server) loadAdminCallDetail(w http.ResponseWriter, r *http.Request) (ad
 		return detail, false
 	}
 	if s.Store == nil || call.S3Prefix == "" {
-		http.Error(w, "s3_missing: detail storage is not configured", http.StatusNotFound)
+		writeAdminError(w, r, http.StatusNotFound, "s3_missing: detail storage is not configured")
 		return detail, false
 	}
 	var meta callMeta
@@ -146,6 +146,10 @@ func (s *Server) loadAdminCallDetail(w http.ResponseWriter, r *http.Request) (ad
 		}
 	}
 	for _, file := range meta.Files {
+		if !validFileSHA256(file.SHA256) {
+			writeAdminStoreError(w, r, call.S3Prefix+"/meta.json", errAdminInvalidMetadata)
+			return detail, false
+		}
 		url, err := s.Store.FileURL(r.Context(), file.SHA256)
 		if err != nil {
 			writeAdminStoreError(w, r, file.FileKey, err)
@@ -166,15 +170,19 @@ func (s *Server) handleAdminDetailProxy(w http.ResponseWriter, r *http.Request, 
 		http.NotFound(w, r)
 		return
 	}
-	if !s.requireDB(w) {
+	if !s.requireDB(w, r) {
 		return
 	}
 	call, ok := s.lookupAdminCall(w, r)
 	if !ok {
 		return
 	}
-	if s.Store == nil || call.S3Prefix == "" || (kind == "request" && call.RequestBytes == 0) || (kind == "response" && call.ResponseBytes == 0) {
-		http.Error(w, "s3_missing: detail storage is not configured", http.StatusNotFound)
+	if s.Store == nil || call.S3Prefix == "" {
+		writeAdminError(w, r, http.StatusNotFound, "s3_missing: detail storage is not configured")
+		return
+	}
+	if (kind == "request" && call.RequestBytes == 0) || (kind == "response" && call.ResponseBytes == 0) {
+		writeAdminError(w, r, http.StatusNotFound, "s3_missing: detail body is empty")
 		return
 	}
 	key := call.S3Prefix + "/" + kind + ".txt"

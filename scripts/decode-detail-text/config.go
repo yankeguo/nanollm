@@ -11,10 +11,11 @@ import (
 const defaultS3Region = "us-east-1"
 
 // s3Settings is the minimal object-store configuration this one-off tool needs.
-// It deliberately reads only the documented S3_* environment variables so it
-// can never require the server's MySQL/admin/proxy configuration. The variable
-// names and the S3_* > vendor-alias precedence match s3_config.go, but the
-// server's S3Config lives in package main and cannot be imported from a script.
+// It deliberately reads only the documented S3_* environment variables (not the
+// server's vendor aliases or YAML) so it can never require the server's
+// MySQL/admin/proxy configuration. The S3_* variable names match s3_config.go,
+// but the server's S3Config lives in package main and cannot be imported from a
+// script.
 type s3Settings struct {
 	Endpoint        string
 	Bucket          string

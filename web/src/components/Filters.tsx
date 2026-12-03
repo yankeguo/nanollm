@@ -1,10 +1,10 @@
-import { useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { FilterData } from "../types";
 import { browserTimeZone } from "../lib/format";
 
 function wallParts(date: Date, zone: string): Record<string, string> {
   const parts: Record<string, string> = {};
-  new Intl.DateTimeFormat("en-CA", {
+  const options: Intl.DateTimeFormatOptions = {
     timeZone: zone,
     year: "numeric",
     month: "2-digit",
@@ -12,11 +12,16 @@ function wallParts(date: Date, zone: string): Record<string, string> {
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23",
-  })
-    .formatToParts(date)
-    .forEach((part) => {
-      parts[part.type] = part.value;
-    });
+  };
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat("en-CA", options);
+  } catch {
+    formatter = new Intl.DateTimeFormat("en-CA", { ...options, timeZone: "UTC" });
+  }
+  formatter.formatToParts(date).forEach((part) => {
+    parts[part.type] = part.value;
+  });
   return parts;
 }
 
@@ -102,19 +107,28 @@ function DimensionSelect({
   );
 }
 
+function zonedWall(rfc: string, fallback: string, zone: string): string {
+  if (!rfc) return fallback;
+  const date = new Date(rfc);
+  return Number.isNaN(date.getTime()) ? fallback : wallValue(date, zone);
+}
+
 export function WindowFilter({ filter, onNavigate }: { filter: FilterData; onNavigate: (url: string) => void }) {
-  const initialZone = filter.tz_explicit ? filter.tz : browserTimeZone();
+  const initialZone = (filter.tz_explicit ? filter.tz : browserTimeZone()) || "UTC";
   const [range, setRange] = useState(filter.range);
-  const [zone, setZone] = useState(initialZone || "UTC");
+  const [zone, setZone] = useState(initialZone);
   const [rangeError, setRangeError] = useState("");
   const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const zoned = (rfc: string, fallback: string) => {
-    if (!rfc) return fallback;
-    const date = new Date(rfc);
-    return Number.isNaN(date.getTime()) ? fallback : wallValue(date, initialZone);
-  };
-  const [from, setFrom] = useState(() => zoned(filter.from_rfc, filter.from_local));
-  const [to, setTo] = useState(() => zoned(filter.to_rfc, filter.to_local));
+  const [from, setFrom] = useState(() => zonedWall(filter.from_rfc, filter.from_local, initialZone));
+  const [to, setTo] = useState(() => zonedWall(filter.to_rfc, filter.to_local, initialZone));
+  useEffect(() => {
+    const nextZone = (filter.tz_explicit ? filter.tz : browserTimeZone()) || "UTC";
+    setRange(filter.range);
+    setZone(nextZone);
+    setRangeError("");
+    setFrom(zonedWall(filter.from_rfc, filter.from_local, nextZone));
+    setTo(zonedWall(filter.to_rfc, filter.to_local, nextZone));
+  }, [filter.range, filter.from_rfc, filter.to_rfc, filter.from_local, filter.to_local, filter.tz, filter.tz_explicit]);
   const zones = useMemo(() => {
     let supported: string[] = [];
     try {
@@ -142,15 +156,19 @@ export function WindowFilter({ filter, onNavigate }: { filter: FilterData; onNav
     changeRange(filter.range_options[next]!);
   };
   const changeZone = (next: string) => {
-    setZone(next);
-    for (const [rfc, set] of [
-      [filter.from_rfc, setFrom],
-      [filter.to_rfc, setTo],
-    ] as const) {
-      if (!rfc) continue;
-      const date = new Date(rfc);
+    const convert = (current: string, fallbackRFC: string, set: (value: string) => void) => {
+      const edited = instantFromWall(current, zone);
+      if (edited && !Number.isNaN(edited.getTime())) {
+        set(wallValue(edited, next));
+        return;
+      }
+      if (!fallbackRFC) return;
+      const date = new Date(fallbackRFC);
       if (!Number.isNaN(date.getTime())) set(wallValue(date, next));
-    }
+    };
+    convert(from, filter.from_rfc, setFrom);
+    convert(to, filter.to_rfc, setTo);
+    setZone(next);
   };
   const applyCustom = (event: SubmitEvent) => {
     event.preventDefault();
@@ -200,7 +218,7 @@ export function WindowFilter({ filter, onNavigate }: { filter: FilterData; onNav
         </div>
       </div>
       {range === "custom" && (
-        <form class="rangefilter custombits flex flex-wrap items-center gap-2 rounded-xl border border-edge bg-surface p-3 shadow-sm sm:absolute sm:right-0 sm:top-full sm:z-10 sm:mt-3 sm:w-max sm:justify-end" aria-label="Custom time range" onSubmit={applyCustom}>
+        <form class="rangefilter custombits flex flex-wrap items-center gap-2 rounded-xl border border-edge bg-surface p-3 shadow-sm sm:absolute sm:right-0 sm:top-full sm:z-10 sm:mt-3 sm:w-max sm:max-w-[calc(100vw-2rem)] sm:justify-end" aria-label="Custom time range" onSubmit={applyCustom}>
           <input type="datetime-local" aria-label="From" aria-describedby={rangeError ? "custom-range-error" : undefined} class="input input-sm w-full sm:w-44" value={from} onInput={(e) => setFrom(e.currentTarget.value)} required />
           <span class="text-fg-subtle" aria-hidden="true">→</span>
           <input type="datetime-local" aria-label="To" aria-describedby={rangeError ? "custom-range-error" : undefined} class="input input-sm w-full sm:w-44" value={to} onInput={(e) => setTo(e.currentTarget.value)} required />

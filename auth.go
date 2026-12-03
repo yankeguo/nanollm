@@ -59,7 +59,10 @@ func (c *Config) lookupAPIKey(value string) *APIKey {
 	sum := sha256.Sum256([]byte(value))
 	var found *APIKey
 	for i := range c.APIKeys {
-		want := sha256.Sum256([]byte(c.APIKeys[i].Value))
+		want := c.APIKeys[i].digest
+		if !c.APIKeys[i].digestDone {
+			want = sha256.Sum256([]byte(c.APIKeys[i].Value))
+		}
 		if subtle.ConstantTimeCompare(sum[:], want[:]) == 1 {
 			found = &c.APIKeys[i]
 		}

@@ -346,6 +346,11 @@ func TestAdminLogoutSameOrigin(t *testing.T) {
 			want: false,
 		},
 		{
+			name:   "origin with userinfo rejected",
+			origin: "https://user@" + host, xfp: "https",
+			want: false,
+		},
+		{
 			name:   "malformed origin rejected",
 			origin: "://", xfp: "https",
 			want: false,
@@ -566,7 +571,7 @@ func TestAdminFilterRoundTrip(t *testing.T) {
 		APIKey:   "alice",
 		Outcome:  "error",
 	}
-	q := orig.values("usage")
+	q := orig.values()
 	got := parseAdminFilter(q, now, "usage")
 	require.Equal(t, orig.Range, got.Range)
 	require.Equal(t, "day", got.Bucket) // derived from the 14-day span
@@ -579,14 +584,14 @@ func TestAdminFilterRoundTrip(t *testing.T) {
 	require.True(t, orig.To.Equal(got.To))
 
 	empty := parseAdminFilter(url.Values{}, now, "usage")
-	require.Empty(t, empty.values("usage").Encode())
+	require.Empty(t, empty.values().Encode())
 }
 
 func TestAdminFilterCrossLinks(t *testing.T) {
 	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
 	f := parseAdminFilter(url.Values{"range": []string{"30d"}, "model": []string{"fast"}, "page": []string{"3"}}, now, "usage")
-	usage := f.path("usage", "/usage")
-	calls := f.path("calls", "/calls")
+	usage := f.path("/usage")
+	calls := f.path("/calls")
 	require.Contains(t, usage, "range=30d")
 	require.Contains(t, usage, "model=fast")
 	require.NotContains(t, usage, "page=")
@@ -597,7 +602,7 @@ func TestAdminFilterCrossLinks(t *testing.T) {
 
 	fromCalls := parseAdminFilter(url.Values{"model": []string{"fast"}}, now, "calls")
 	require.Equal(t, "7d", fromCalls.Range)
-	usageFromCalls := fromCalls.forUsage().path("usage", "/usage")
+	usageFromCalls := fromCalls.forUsage().path("/usage")
 	require.Equal(t, "/usage?model=fast", usageFromCalls)
 
 	require.Equal(t, "/calls?model=fast", callsCursorURL(fromCalls, "", ""))
@@ -671,12 +676,35 @@ func TestOutcomeSQL(t *testing.T) {
 	clause, args = outcomeSQL("error")
 	require.Contains(t, clause, "http_status != ?")
 	require.Contains(t, clause, "error != ?")
-	require.Equal(t, []any{0, 200, 300, errCanceled}, args)
+	require.Equal(t, []any{0, errCanceled, 200, 300}, args)
 	clause, args = outcomeSQL("")
 	require.Empty(t, clause)
 	require.Nil(t, args)
 	require.Equal(t, "", parseOutcome("nope"))
 	require.Equal(t, "ok", parseOutcome("ok"))
+	require.Equal(t, "ok", parseOutcome(" ok "))
+
+	db := openCallLoggerTestDB(t)
+	now := time.Now().UTC()
+	rows := []LLMCallIndex{
+		{ID: testAdminCallULID(0), CreatedAt: now, Model: "m", Provider: "p", APIKeyName: "k", HTTPStatus: 200},
+		{ID: testAdminCallULID(1), CreatedAt: now, Model: "m", Provider: "p", APIKeyName: "k", HTTPStatus: 500},
+		{ID: testAdminCallULID(2), CreatedAt: now, Model: "m", Provider: "p", APIKeyName: "k", HTTPStatus: 200, Error: "stream copy failed"},
+		{ID: testAdminCallULID(3), CreatedAt: now, Model: "m", Provider: "p", APIKeyName: "k", HTTPStatus: 500, Error: errCanceled},
+		{ID: testAdminCallULID(4), CreatedAt: now, Model: "m", Provider: "p", APIKeyName: "k", HTTPStatus: 0, Error: "dial failed"},
+		{ID: testAdminCallULID(5), CreatedAt: now, Model: "m", Provider: "p", APIKeyName: "k", HTTPStatus: 0, Error: errCanceled},
+	}
+	require.NoError(t, db.Create(&rows).Error)
+	countOutcome := func(outcome string) []string {
+		var ids []string
+		clause, args := outcomeSQL(outcome)
+		require.NoError(t, db.Model(&LLMCallIndex{}).Where(clause, args...).Order("id ASC").Pluck("id", &ids).Error)
+		return ids
+	}
+	require.Equal(t, []string{testAdminCallULID(0)}, countOutcome("ok"))
+	require.Equal(t, []string{testAdminCallULID(1), testAdminCallULID(2)}, countOutcome("error"))
+	require.Equal(t, []string{testAdminCallULID(3), testAdminCallULID(5)}, countOutcome("canceled"))
+	require.Equal(t, []string{testAdminCallULID(4)}, countOutcome("no_response"))
 }
 
 func TestAdminFilterSQL(t *testing.T) {
@@ -956,6 +984,13 @@ func TestAdminCallsNumericPagesTotalsFiltersAndBounds(t *testing.T) {
 	require.Zero(t, empty.Calls.Total)
 	require.Zero(t, empty.Calls.TotalPages)
 	require.Empty(t, empty.Calls.Rows)
+
+	// Empty cursor traversal after a cursor must not ping-pong back to before=.
+	afterEmpty := get("/calls?after="+testAdminCallULID(999)+"&model=missing", http.StatusOK)
+	require.Empty(t, afterEmpty.Calls.Rows)
+	require.Empty(t, afterEmpty.Calls.Prev)
+	require.Empty(t, afterEmpty.Calls.Next)
+
 	for _, target := range []string{
 		"/calls?page=0", "/calls?page=-1", "/calls?page=nope", "/calls?page=4",
 		"/calls?page=1000000", "/calls?offset=50000000",

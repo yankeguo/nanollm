@@ -74,16 +74,16 @@ nanollm/files/<sha256>
 
 对象语义：
 
-- `request.txt` / `response.txt` 是 `text/plain; charset=utf-8` 的归档 transcript；空 body 不写对应对象。SSE/NDJSON 保留原始字节，不做 JSON 字符串编码或 delta 合并。历史 `request.json` / `response.json` 对象不再读取，对应详情面板显示友好的“不可用”提示；按用户决定不提供回填脚本。
+- `request.txt` / `response.txt` 是 `text/plain; charset=utf-8` 的归档 transcript；空 body 不写对应对象。SSE/NDJSON 保留原始字节，不做 JSON 字符串编码或 delta 合并。历史 `request.json` / `response.json` 对象不再读取，对应详情面板显示友好的“不可用”提示；若早期 rc 版本遗留过 JSON 字符串编码的 `.txt` 对象，可使用 `scripts/decode-detail-text`（通过 `S3_*` 环境变量）进行检查与修复。
 - 调用级 `files/{seq}-{sha}-{name}` 是 **JSON 描述符，不是附件字节**。描述符包含 `sha256`、`mime_type`、`size`、`name`、`key`、`file_key`。
 - **真实附件字节只在内容寻址的 `files/{sha256}` 保存一份**，跨调用按 SHA256 去重；调用级描述符引用它。系统不维护引用计数，也没有应用侧附件 GC。
 - `meta.json` 包含 slim `call` 和 `files` 描述符数组，最后写入，作为调用级 manifest/commit mark。之前任一步失败都可能留下部分对象。详情读取始终以该 manifest 为完整性边界，而不是以提示性的 `s3_missing` 标志为准。
 - data URL、Anthropic base64 source、OpenAI audio / `b64_json`、System One 图片资源等可在归档副本中提取为附件，归档 JSON 原位置变为 `<file:{sha256}>`。
-- request/response 归档体大于 **16 MiB − 1 字节（16,777,215 字节）**时跳过附件提取，也就是达到 16 MiB 即跳过；解码后小于 **32 字节**的 payload 不提取，单个解码后大于 16,777,215 字节的文件保留在归档 JSON 中。
+- 流式 `sse`/`ndjson` 响应以及大于 **16 MiB − 1 字节（16,777,215 字节）**（即达到 16 MiB）的归档体跳过附件提取；解码后小于 **32 字节**的 payload 不提取，单个解码后大于 16,777,215 字节的文件保留在归档 JSON 中。
 
 ### 流式上传、gzip 与透穿保证
 
-request/response 文本通过 S3 `PutObject` 流式上传。未压缩大小达到 `gzip_threshold` 时，通过流式 pipe 压缩并上传。大于 **16 MiB − 1 字节**的响应会从内存日志落入专用 `nanollm-spool` 临时目录中权限为 0600 的文件，再**完整流式上传，不截断正文**。例外是可触发故障转移的灾难性 **502/503/504** 响应：为了及时尝试下一个供应商，最多只读取并归档 **256 KiB** 上游错误正文；启动时会在归档 worker 启动前 best-effort 清扫该目录的崩溃残留，正常清理及清理失败都会记录日志，代理响应不受影响。SSE/NDJSON 原始字节直接流向文本对象，不经过 JSON 字符串转换。slim 索引同步提交后，对象归档由单 worker、64 个调用容量的有界队列执行；队列满时施加背压，优雅关闭会在在途请求结束后 drain 已接收任务。worker 在归档尝试结束后删除临时文件。大 JSON 的 usage 字段通过增量扫描从文件提取，不把整个响应读回内存。
+request/response 文本通过 S3 `PutObject` 流式上传。未压缩大小达到 `gzip_threshold` 时压缩后上传。大于 **16 MiB − 1 字节**的响应会从内存日志落入专用 `nanollm-spool` 临时目录中权限为 0600 的文件，再**完整流式上传，不截断正文**。例外是可触发故障转移的灾难性 **502/503/504** 响应：为了及时尝试下一个供应商，最多只读取并归档 **256 KiB** 上游错误正文；启动时会在归档 worker 启动前 best-effort 清扫该目录的崩溃残留，正常清理及清理失败都会记录日志，代理响应不受影响。SSE/NDJSON 原始字节直接流向文本对象，不经过 JSON 字符串转换。slim 索引同步提交后，对象归档由单 worker、64 个调用容量的有界队列执行；队列满时施加背压，优雅关闭会在在途请求结束后 drain 已接收任务。worker 在归档尝试结束后删除临时文件。大 JSON 的 usage 字段通过增量扫描从文件提取，不把整个响应读回内存。
 
 未知长度、不可 seek 的上传流会先通过临时文件测量，再携带 `Content-Length` 上传，以兼容 MinIO 等拒绝未知长度请求的 provider；该过程不把 body 整体读入内存，请求结束后删除文件。未知长度 JSON 也先测量再判断 gzip 阈值，小流不会被无条件压缩。
 

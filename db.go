@@ -24,7 +24,7 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// maxInlineDetailBytes bounds in-memory extraction/coalescing; larger responses
+// maxInlineDetailBytes bounds in-memory call-log buffering; larger responses
 // spill to a temporary file and are uploaded in full.
 const maxInlineDetailBytes = 1<<24 - 1
 const maxErrorLen = 1024

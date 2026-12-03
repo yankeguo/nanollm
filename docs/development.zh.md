@@ -10,11 +10,12 @@
 ## 开发与测试
 
 ```bash
-(cd web && bun install && bun run typecheck && bun test && bun run build)
-go test ./...
+(cd web && bun install --frozen-lockfile && bun run typecheck && bun test && bun run build)
+go test -race ./...
+gofmt -w .
 ```
 
-`bun test` 使用 happy-dom 运行 Preact 组件、局部导航、详情正文直连/403 重试和格式化测试；前端仍由 esbuild + PostCSS Tailwind 4 构建，并在 Go 构建前嵌入。普通 Go 单元测试不需要外部 MySQL 或对象存储。`NANOLLM_TEST_MYSQL_DSN` 可启用 MySQL Usage series 测试，但 DSN 必须指向**可销毁的 MySQL 8.x 测试库**，因为测试会清空 `llm_call_index`。
+`bun test` 使用 happy-dom 运行 Preact 组件、局部导航、详情正文直连/403 重试和格式化测试；前端仍由 esbuild + PostCSS Tailwind 4 构建，并在 Go 构建前嵌入。普通 Go 单元测试不需要外部 MySQL 或对象存储。`NANOLLM_TEST_MYSQL_DSN` 可启用 MySQL Usage series 与 distinct-plan 测试（`TestUsageSeriesMetricAveragesMySQL`、`TestAdminDistinctPlanMySQL`），但 DSN 必须指向**可销毁的 MySQL 8.x 测试库**，因为测试会清空 `llm_call_index`。
 
 真实 `TestRustFSRealEndToEnd` 默认跳过，通过以下变量显式启用；测试创建的一次性 Docker 命名容器和命名卷均由 cleanup 删除：
 
@@ -45,4 +46,5 @@ NANOLLM_TEST_S3_IMAGE=registry.example.com/superhive/rustfs:1.0.0 \
 | `proxy.go`、`failover.go`、`rewrite.go`、`usage.go`、`spool.go` | 有序上游尝试、原始请求/响应转发、usage 检查和大响应落盘 |
 | `db.go`、`s3.go`、`s3_config.go`、`files.go` | MySQL slim 索引、对象存储、环境变量覆盖和内容寻址附件 |
 | `admin*.go`、`admin_tmpl.go`、`web_static.go` | Cookie 认证管理端、JSON/HTML 页面数据、详情读取和嵌入静态资源 |
+| `scripts/` | 运维 CLI：`gen-admin-password`（scrypt 哈希工具）与 `decode-detail-text`（S3 详情文本检查/修复工具） |
 | `web/` | bun + Preact/TypeScript 管理端，以及 esbuild/PostCSS/Tailwind 构建 |

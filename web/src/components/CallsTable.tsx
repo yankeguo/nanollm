@@ -49,17 +49,17 @@ export function Pager({ calls, navigate }: { calls: CallsData; navigate: (url: s
     <div class="my-4 flex justify-center" data-testid="calls-pager">
       <nav class="flex max-w-full items-center justify-center" aria-label="Calls pages">
         <div class="hidden flex-wrap items-center justify-center gap-1.5 sm:flex">
-          <PageLink url={numberedPageURL(calls, 1)} navigate={navigate} label="First page"><span aria-hidden="true">«</span></PageLink>
+          <PageLink url={calls.page <= 1 ? "" : numberedPageURL(calls, 1)} navigate={navigate} label="First page"><span aria-hidden="true">«</span></PageLink>
           <PageLink url={calls.prev} navigate={navigate} label="Previous page"><span aria-hidden="true">‹</span></PageLink>
           {items.map((item, index) => item === "ellipsis" ? (
             <span key={`ellipsis-${index}`} class="px-1.5 text-fg-subtle" aria-hidden="true">…</span>
           ) : (
-            <PageLink key={item} url={numberedPageURL(calls, item)} navigate={navigate} label={`Page ${item}`} current={item === calls.page}>
+            <PageLink key={item} url={item === calls.page ? "" : numberedPageURL(calls, item)} navigate={navigate} label={`Page ${item}`} current={item === calls.page}>
               <span class="min-w-5 text-center">{item}</span>
             </PageLink>
           ))}
           <PageLink url={calls.next} navigate={navigate} label="Next page"><span aria-hidden="true">›</span></PageLink>
-          <PageLink url={numberedPageURL(calls, calls.total_pages)} navigate={navigate} label="Last page"><span aria-hidden="true">»</span></PageLink>
+          <PageLink url={calls.page >= calls.total_pages ? "" : numberedPageURL(calls, calls.total_pages)} navigate={navigate} label="Last page"><span aria-hidden="true">»</span></PageLink>
         </div>
         <div class="flex items-center justify-center gap-3 sm:hidden">
           <PageLink url={calls.prev} navigate={navigate} label="Previous page"><span aria-hidden="true">‹</span></PageLink>
@@ -97,6 +97,7 @@ function Row({ row, selected, rowRef, onFocus }: { row: CallRow; selected: boole
       onClick={(event) => {
         const target = event.target as Element | null;
         if (target?.closest("a,button,select,input,textarea,label")) return;
+        if (window.getSelection()?.toString()) return;
         openDetail(row, event);
       }}
       onKeyDown={(event) => {
@@ -146,8 +147,12 @@ export function CallsTable({ calls, navigate, loading = false }: { calls: CallsD
     setActive(-1);
   }, [calls.rows, query]);
 
+  const stateRef = useRef({ active, filtered, query, loading });
+  stateRef.current = { active, filtered, query, loading };
+
   useEffect(() => {
     const keyboard = (event: KeyboardEvent) => {
+      const { active: curActive, filtered: curFiltered, query: curQuery, loading: curLoading } = stateRef.current;
       const target = event.target;
       const editable = target instanceof Element ? target.closest("input,select,textarea,[contenteditable='true']") : null;
       if (event.key === "/" && !editable && !event.metaKey && !event.ctrlKey && !event.altKey) {
@@ -155,21 +160,21 @@ export function CallsTable({ calls, navigate, loading = false }: { calls: CallsD
         search.current?.focus();
         return;
       }
-      if (event.key === "Escape" && target === search.current && query) {
+      if (event.key === "Escape" && target === search.current && curQuery) {
         event.preventDefault();
         setQuery("");
         return;
       }
-      if (editable || event.metaKey || event.ctrlKey || event.altKey || (event.key !== "j" && event.key !== "k")) return;
-      if (!filtered.length) return;
+      if (editable || curLoading || event.metaKey || event.ctrlKey || event.altKey || (event.key !== "j" && event.key !== "k")) return;
+      if (!curFiltered.length) return;
       event.preventDefault();
-      const next = event.key === "j" ? Math.min(filtered.length - 1, active + 1) : Math.max(0, active < 0 ? 0 : active - 1);
+      const next = event.key === "j" ? Math.min(curFiltered.length - 1, curActive + 1) : Math.max(0, curActive < 0 ? 0 : curActive - 1);
       setActive(next);
       rowRefs.current[next]?.focus();
     };
     window.addEventListener("keydown", keyboard);
     return () => window.removeEventListener("keydown", keyboard);
-  }, [active, filtered, query]);
+  }, []);
 
   const hasFilterTotal = calls.page > 0 && Number.isFinite(calls.total) && calls.total >= 0;
 
@@ -184,7 +189,7 @@ export function CallsTable({ calls, navigate, loading = false }: { calls: CallsD
           <label class="relative block w-full sm:w-72">
             <span class="sr-only">Search calls on this page</span>
             <span class="icon-[lucide--search] pointer-events-none absolute top-2.5 left-3 text-fg-subtle" />
-            <input ref={search} id="calls-search" class="input input-sm pl-9 pr-9" type="search" placeholder="Filter this page…" value={query} onInput={(event) => setQuery(event.currentTarget.value)} />
+            <input ref={search} id="calls-search" class="input input-sm pl-9 pr-9 [&::-webkit-search-cancel-button]:hidden" type="search" placeholder="Filter this page…" value={query} onInput={(event) => setQuery(event.currentTarget.value)} />
             <kbd class="pointer-events-none absolute top-1.5 right-2 rounded border border-edge bg-surface-raised px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle">/</kbd>
           </label>
         </div>

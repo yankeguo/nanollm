@@ -63,7 +63,7 @@ func outcomeSQL(outcome string) (string, []any) {
 	case "no_response":
 		return "http_status = ? AND (error IS NULL OR error != ?)", []any{0, errCanceled}
 	case "error":
-		return "http_status != ? AND ((http_status < ? OR http_status >= ?) OR (error != '' AND error IS NOT NULL AND error != ?))", []any{0, 200, 300, errCanceled}
+		return "http_status != ? AND (error IS NULL OR error != ?) AND (http_status < ? OR http_status >= ? OR (error IS NOT NULL AND error != ''))", []any{0, errCanceled, 200, 300}
 	default:
 		return "", nil
 	}
@@ -285,8 +285,8 @@ func listCalls(db *gorm.DB, f adminFilter, before, after string, limit int) (row
 	if after != "" {
 		slices.Reverse(rows)
 	}
-	hasNewer = before != "" || after != "" && extra
-	hasOlder = after != "" || extra
+	hasNewer = before != "" || (after != "" && extra)
+	hasOlder = (len(rows) > 0 && after != "") || extra
 	return rows, hasNewer, hasOlder, nil
 }
 

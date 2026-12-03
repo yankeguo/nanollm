@@ -727,3 +727,14 @@ models:
 	_, err := loadConfig(path)
 	require.ErrorContains(t, err, "openai_completions url is required")
 }
+
+func TestMergeHeadersCanonicalizesCaseInsensitiveOverride(t *testing.T) {
+	merged := mergeHeaders(
+		map[string]string{"authorization": "Bearer base", "x-custom": "one"},
+		map[string]string{"Authorization": "Bearer override"},
+	)
+	require.Equal(t, map[string]string{
+		"Authorization": "Bearer override",
+		"X-Custom":      "one",
+	}, merged)
+}

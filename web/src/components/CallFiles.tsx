@@ -1,18 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { CallFile } from "../types";
+import { formatByteSize } from "../lib/preview";
 import { CopyButton } from "./CopyButton";
-
-function formatBytes(size: number): string {
-  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-  let value = Math.max(0, size);
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit++;
-  }
-  const digits = unit > 0 ? 1 : 0;
-  return `${value.toFixed(digits)} ${units[unit]}`;
-}
 
 function fileName(file: CallFile): string {
   return file.name || "attachment";
@@ -36,7 +25,7 @@ function Attachment({ file, onPreview }: { file: CallFile; onPreview: (file: Cal
       )}
       <div class="p-3">
         <h3 class="break-all text-sm font-medium text-fg" title={name}>{name}</h3>
-        <p class="sub">{file.mime_type} · {formatBytes(file.size)}</p>
+        <p class="sub">{file.mime_type} · {formatByteSize(file.size, 1)}</p>
         <a href={file.url} download={name} target="_blank" rel="noopener" class="btn btn-sm btn-outline-secondary mt-3" aria-label={`Open or save ${name}`} title="Open in a new tab; use the browser save command if the object displays inline">
           <span class="icon-[lucide--external-link]" aria-hidden="true" /> Open / save
         </a>
@@ -71,10 +60,11 @@ export function CallFiles({ files }: { files: CallFile[] }) {
         event.preventDefault();
         return;
       }
-      if (event.shiftKey && (document.activeElement === first || !dialogRef.current.contains(document.activeElement))) {
+      const outside = !dialogRef.current.contains(document.activeElement);
+      if (event.shiftKey && (document.activeElement === first || outside)) {
         event.preventDefault();
         last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
+      } else if (!event.shiftKey && (document.activeElement === last || outside)) {
         event.preventDefault();
         first.focus();
       }

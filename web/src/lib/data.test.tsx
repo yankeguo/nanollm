@@ -120,4 +120,21 @@ describe("shared page data", () => {
     await expect(fetchPage("/calls", fetchMock as unknown as typeof fetch)).resolves.toEqual(expected);
     expect(assign).toHaveBeenCalledTimes(0);
   });
+
+  test("failed usePageData navigation does not push the failed URL into history", async () => {
+    window.history.replaceState({}, "", "/usage");
+    const fetchMock = mock(async () => new Response("server error", { status: 500 }));
+    function Harness() {
+      const { error, navigate } = usePageData(pageData("usage"), fetchMock as unknown as typeof fetch);
+      return <><button onClick={() => navigate("/usage?range=30d")}>30d</button><span>{error}</span></>;
+    }
+    await act(async () => render(<Harness />, container));
+    await act(async () => {
+      container.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0 }));
+      await tick();
+      await tick();
+    });
+    expect(window.location.pathname + window.location.search).toBe("/usage");
+    expect(container.querySelector("span")?.textContent).toContain("HTTP 500");
+  });
 });

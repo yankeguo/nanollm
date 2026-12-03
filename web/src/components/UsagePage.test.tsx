@@ -111,4 +111,30 @@ describe("Usage client navigation", () => {
     expect(container.querySelector(".window-filter")!.querySelector(".filter-chip")).toBeNull();
     expect(container.querySelector("section[aria-label='Dashboard filters']")!.querySelector("[data-testid='filter-status']")).not.toBeNull();
   });
+
+  test("dimension changes keep open Custom range inputs and select focus intact", async () => {
+    const initial = usagePage();
+    const updated = usagePage();
+    updated.filter = { ...updated.filter!, model: "fast" };
+    const fetchMock = mock(async () => jsonResponse(updated));
+    await act(async () => {
+      render(<UsagePage initial={initial} fetchImpl={fetchMock as unknown as typeof fetch} />, container);
+      await tick();
+    });
+
+    const custom = Array.from(container.querySelectorAll<HTMLButtonElement>("[role='radio']")).find((r) => r.textContent === "Custom")!;
+    await act(async () => custom.click());
+    expect(container.querySelector("form.rangefilter")).not.toBeNull();
+
+    const select = container.querySelector<HTMLSelectElement>("select[aria-label='Model filter']")!;
+    select.focus();
+    await act(async () => {
+      select.value = "fast";
+      select.dispatchEvent(new Event("change", { bubbles: true, cancelable: true }));
+      await tick();
+      await tick();
+    });
+    expect(document.activeElement).toBe(select);
+    expect(container.querySelector("form.rangefilter")).not.toBeNull();
+  });
 });
