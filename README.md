@@ -1,6 +1,6 @@
 # nanollm
 
-[中文运维文档](README.zh.md)
+[中文 README](README.zh.md)
 
 A small OpenAI- and Anthropic-compatible LLM reverse proxy. Map one client-facing model name to ordered upstream providers without converting between API protocols.
 

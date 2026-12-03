@@ -121,7 +121,7 @@ func TestDocumentationContracts(t *testing.T) {
 			id: "D-10_bilingual_ops_links_permissions_troubleshooting",
 			required: map[string][]string{
 				"README.md": {
-					"[中文运维文档](README.zh.md)",
+					"[中文 README](README.zh.md)",
 				},
 				"docs/admin.md": {
 					"Only authenticated admin responses add the selected S3 public origin to CSP",
